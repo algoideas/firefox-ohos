@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Firefox for OpenHarmony <noreply@example.com>
+Date: Mon, 1 Jan 2026 00:00:00 +0000
+Subject: [PATCH] harfbuzz: OpenHarmony cross-build adjustments
+
+Cross-compilation adjustments required to build this library
+for OpenHarmony (aarch64-linux-ohos / x86_64-linux-ohos).
+
+---
+diff --git a/harfbuzz/src/hb-common.h b/harfbuzz/src/hb-common.h
+--- a/harfbuzz/src/hb-common.h
++++ b/harfbuzz/src/hb-common.h
+@@ -34,7 +34,16 @@
+ #define HB_COMMON_H
+ 
+ #ifndef HB_EXTERN
+-#define HB_EXTERN extern
++/* OpenHarmony cross-build: harfbuzz compiles with -fvisibility=hidden
++ * (inherited from the project default + -fvisibility-inlines-hidden in
++ * meson.build). Without an explicit visibility("default") attribute the
++ * default HB_EXTERN=extern leaves every hb_* public symbol hidden, breaking
++ * pango/cairo/GTK consumers. Force default visibility on the public API. */
++#  if defined(__GNUC__) && __GNUC__ >= 4
++#    define HB_EXTERN __attribute__((visibility("default"))) extern
++#  else
++#    define HB_EXTERN extern
++#  endif
+ #endif
+ 
+ #ifndef HB_BEGIN_DECLS
+
+-- 
+2.39.0

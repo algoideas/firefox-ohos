@@ -1,0 +1,442 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Firefox for OpenHarmony <dev@firefox-ohos.invalid>
+Date: Thu, 1 Jan 2026 00:00:00 +0000
+Subject: [PATCH] build: OpenHarmony target support in moz.configure and mozbuild
+
+---
+ 15 file(s) changed, 132 insertion(s)(+), 45 deletion(s)(-)
+
+--- a/build/moz.configure/toolchain.configure
++++ b/build/moz.configure/toolchain.configure
+@@ -1644,9 +1644,14 @@
+         # This version can be no higher than the version used in
+         # src/bootstrap/src/core/build_steps/llvm.rs's check_llvm_version in the source
+         # code of the minimum supported Rust version.
+-        if info.type in ("clang", "clang-cl") and info.version < "19.0":
++        # OpenHarmony port: relax floor to clang 10.
++        # - host: only clang-10/gcc-9 available on the build host
++        #   (verified host tools build with clang-10)
++        # - target: OHOS NDK (SDK 18) ships clang 15.0.4
++        # 158 upstream raised the floor to 19 for Rust-LTO toolchain alignment.
++        if info.type in ("clang", "clang-cl") and info.version < "10.0":
+             raise FatalCheckError(
+-                "Only %s 19.0 or newer is supported (found version %s)."
++                "Only %s 10.0 or newer is supported (found version %s)."
+                 % (("clang/llvm" if info.type == "clang" else "clang-cl"), info.version)
+             )
+ 
+@@ -2230,17 +2235,22 @@
+     flags = ("-gdwarf-4",)
+     if compiler_info.type == "clang":
+         # This improves debuginfo size.
+-        flags += (
+-            "-gsimple-template-names",
+-            # clang will warn about this argument not being used in some compiler
+-            # invocations that don't involve codegen (like clang-plugin checks or
+-            # linking), and we don't have a great way of conditionally skipping it...
+-            # See https://reviews.llvm.org/D18706 and http://reviews.llvm.org/D11374 for
+-            # context about this flag.
+-            "--start-no-unused-arguments",
+-            "-mllvm=-dwarf-linkage-names=Abstract",
+-            "--end-no-unused-arguments",
+-        )
++        # OpenHarmony port: the OHOS NDK toolchain is clang 15, which predates
++        # -gsimple-template-names/-mllvm=-dwarf-linkage-names=Abstract (LLVM
++        # 16+); passing them fails every cc-rs compilation with "unknown
++        # argument". Only emit them for clang >= 16 (upstream floor is 19).
++        if int(compiler_info.version.major or 0) >= 16:
++            flags += (
++                "-gsimple-template-names",
++                # clang will warn about this argument not being used in some compiler
++                # invocations that don't involve codegen (like clang-plugin checks or
++                # linking), and we don't have a great way of conditionally skipping it...
++                # See https://reviews.llvm.org/D18706 and http://reviews.llvm.org/D11374 for
++                # context about this flag.
++                "--start-no-unused-arguments",
++                "-mllvm=-dwarf-linkage-names=Abstract",
++                "--end-no-unused-arguments",
++            )
+     return flags
+ 
+ 
+--- a/toolkit/moz.configure
++++ b/toolkit/moz.configure
+@@ -267,6 +267,9 @@
+ # ==============================================================
+ @depends(target)
+ def midir_linux_support(target):
++    if str(target.raw_os) == "linux-ohos":
++        # OpenHarmony: no ALSA-based MIDI backend
++        return False
+     return (
+         target.kernel == "Linux" and target.os != "Android" and target.cpu != "riscv64"
+     )
+@@ -302,6 +305,9 @@
+         return ("sunaudio",)
+     elif target.os == "WINNT":
+         return ("wasapi",)
++    elif str(target.raw_os) == "linux-ohos":
++        # OpenHarmony: 用 OHAudio cubeb 后端
++        return ("ohaudio",)
+     else:
+         return ("pulseaudio",)
+ 
+@@ -314,6 +320,7 @@
+         "alsa",
+         "audiounit",
+         "jack",
++        "ohaudio",
+         "opensl",
+         "oss",
+         "pulseaudio",
+@@ -406,6 +413,13 @@
+     return any("wasapi" in value for value in values) or None
+ 
+ 
++@depends("--enable-audio-backends", target)
++def imply_ohaudio(values, target):
++    return any("ohaudio" in value for value in values) or None
++
++
++set_config("MOZ_OHAUDIO", imply_ohaudio, when="--enable-audio-backends")
++
+ set_config("MOZ_AAUDIO", imply_aaudio, when="--enable-audio-backends")
+ 
+ imply_option(
+@@ -615,8 +629,11 @@
+     return toolkit == "gtk"
+ 
+ 
+-@depends(toolkit_gtk, full_toolkit)
+-def toolkit_gtk_x11(toolkit_gtk, full_toolkit):
++@depends(toolkit_gtk, full_toolkit, target)
++def toolkit_gtk_x11(toolkit_gtk, full_toolkit, target):
++    if str(target.raw_os) == "linux-ohos":
++        # OpenHarmony: no X11 (GDK ohos backend via GDK_BACKEND=ohos)
++        return False
+     return toolkit_gtk and full_toolkit != "cairo-gtk3-wayland-only"
+ 
+ 
+@@ -625,8 +642,11 @@
+     return full_toolkit == "cairo-gtk3-wayland"
+ 
+ 
+-@depends(toolkit_gtk, full_toolkit)
+-def toolkit_gtk_wayland(toolkit_gtk, full_toolkit):
++@depends(toolkit_gtk, full_toolkit, target)
++def toolkit_gtk_wayland(toolkit_gtk, full_toolkit, target):
++    if str(target.raw_os) == "linux-ohos":
++        # OpenHarmony: no Wayland (GDK ohos backend via GDK_BACKEND=ohos)
++        return False
+     return toolkit_gtk and full_toolkit != "cairo-gtk3-x11-only"
+ 
+ 
+--- a/python/mozbuild/mozbuild/frontend/data.py
++++ b/python/mozbuild/mozbuild/frontend/data.py
+@@ -311,12 +311,19 @@
+         # Bindings are compiled in unified mode to speed up compilation and
+         # to reduce linker memory size. Note that test bindings are separated
+         # from regular ones so tests bindings aren't shipped.
++        #
++        # some 32-file UnifiedBindings groups. Allow the group size to be
++        # lowered via MOZ_BINDINGS_UNIFIED_GROUP (build-firefox.sh sets 8).
++        import os
++
+         return list(
+             group_unified_files(
+                 sorted(self.all_regular_cpp_basenames()),
+                 unified_prefix="UnifiedBindings",
+                 unified_suffix="cpp",
+-                files_per_unified_file=32,
++                files_per_unified_file=int(
++                    os.environ.get("MOZ_BINDINGS_UNIFIED_GROUP", "32")
++                ),
+             )
+         )
+ 
+--- a/mfbt/Assertions.h
++++ b/mfbt/Assertions.h
+@@ -49,6 +49,18 @@
+  * available to all code, even libraries that don't link with the crash reporter
+  * directly.
+  */
++// OpenHarmony port: build/pure_virtual/pure_virtual.c includes this header
++// in C mode, and clang 15 (OHOS NDK) rejects the C++11 attribute syntax
++// before declarations in C translation units. The attributes are
++// warning-silencing hints only — keep them for C++, drop them for C.
++#if defined(__cplusplus)
++#  define MOZ_MAYBE_UNUSED_ATTR [[maybe_unused]]
++#  define MOZ_MAYBE_UNUSED_NORETURN_ATTR [[maybe_unused, noreturn]]
++#else
++#  define MOZ_MAYBE_UNUSED_ATTR
++#  define MOZ_MAYBE_UNUSED_NORETURN_ATTR
++#endif
++
+ MOZ_BEGIN_EXTERN_C
+ extern MFBT_DATA const char* gMozCrashReason;
+ MOZ_END_EXTERN_C
+@@ -94,11 +106,11 @@
+ MOZ_BEGIN_EXTERN_C
+ 
+ #if defined(ANDROID) && defined(MOZ_DUMP_ASSERTION_STACK)
+-[[maybe_unused]] static void MOZ_ReportAssertionFailurePrintFrame(
++MOZ_MAYBE_UNUSED_ATTR static void MOZ_ReportAssertionFailurePrintFrame(
+     const char* aBuf) {
+   __android_log_print(ANDROID_LOG_FATAL, "MOZ_Assert", "%s", aBuf);
+ }
+-[[maybe_unused]] static void MOZ_CrashPrintFrame(const char* aBuf) {
++MOZ_MAYBE_UNUSED_ATTR static void MOZ_CrashPrintFrame(const char* aBuf) {
+   __android_log_print(ANDROID_LOG_FATAL, "MOZ_Crash", "%s", aBuf);
+ }
+ #endif
+@@ -136,7 +148,7 @@
+  * for use in implementing release-build assertions.
+  */
+ 
+-[[maybe_unused]] static MOZ_COLD MOZ_NEVER_INLINE void
++MOZ_MAYBE_UNUSED_ATTR static MOZ_COLD MOZ_NEVER_INLINE void
+ MOZ_ReportAssertionFailure(const char* aStr, const char* aFilename,
+                            int aLine) MOZ_PRETEND_NORETURN_FOR_STATIC_ANALYSIS {
+   aFilename = MOZ_StripRelativeComponents(aFilename);
+@@ -166,7 +178,7 @@
+ #endif
+ }
+ 
+-[[maybe_unused]] static MOZ_COLD MOZ_NEVER_INLINE void MOZ_ReportCrash(
++MOZ_MAYBE_UNUSED_ATTR static MOZ_COLD MOZ_NEVER_INLINE void MOZ_ReportCrash(
+     const char* aStr, const char* aFilename,
+     int aLine) MOZ_PRETEND_NORETURN_FOR_STATIC_ANALYSIS {
+   aFilename = MOZ_StripRelativeComponents(aFilename);
+@@ -231,7 +243,7 @@
+  * by MSVC, so doing it this way reduces complexity.)
+  */
+ 
+-[[maybe_unused, noreturn]] static MOZ_COLD MOZ_NEVER_INLINE void MOZ_NoReturn(
++MOZ_MAYBE_UNUSED_NORETURN_ATTR static MOZ_COLD MOZ_NEVER_INLINE void MOZ_NoReturn(
+     int aLine) {
+   *((volatile int*)NULL) = aLine;
+   TerminateProcess(GetCurrentProcess(), 3);
+--- a/mfbt/UsingEnum.h
++++ b/mfbt/UsingEnum.h
+@@ -29,7 +29,10 @@
+ // };
+ // ```
+ 
+-#if defined(__cpp_using_enum) && !defined(DEBUG)
++// `using enum` parsing is incomplete (fails on qualified enum-specifiers);
++// OHOS NDK clang <16 must use the constexpr fallback branch.
++#if defined(__cpp_using_enum) && !defined(DEBUG) && \
++    (!defined(__OHOS__) || __clang_major__ >= 16)
+ #  define MOZ_USING_ENUM(ENUM, ...) using enum ENUM
+ #  define MOZ_USING_ENUM_STATIC(ENUM, ...) using enum ENUM
+ #else
+--- a/mozglue/misc/PerfStats.h
++++ b/mozglue/misc/PerfStats.h
+@@ -18,6 +18,15 @@
+ extern "C" bool NS_IsMainThread();
+ #endif
+ 
++// implement std::atomic<double>::fetch_add (C++20 floating-point atomics).
++// Equivalent RMW via a CAS loop; memory_order_relaxed matches all uses below.
++inline void AtomicDoubleFetchAdd(std::atomic<double>& aAtomic, double aValue) {
++  double current = aAtomic.load(std::memory_order_relaxed);
++  while (!aAtomic.compare_exchange_weak(current, current + aValue,
++                                        std::memory_order_relaxed)) {
++  }
++}
++
+ // PerfStats
+ //
+ // Framework for low overhead selective collection of internal performance
+@@ -222,9 +231,9 @@
+   static void RecordMeasurementEndInternal(Metric aMetric) {
+     PerfStats* singleton = GetSingleton();
+     auto idx = static_cast<MetricMask>(aMetric);
+-    singleton->mRecordedTimes[idx].fetch_add(
+-        (TimeStamp::Now() - singleton->mRecordedStarts[idx]).ToMilliseconds(),
+-        std::memory_order_relaxed);
++    AtomicDoubleFetchAdd(
++        singleton->mRecordedTimes[idx],
++        (TimeStamp::Now() - singleton->mRecordedStarts[idx]).ToMilliseconds());
+     ++singleton->mRecordedCounts[idx];
+   }
+ 
+@@ -232,8 +241,8 @@
+                                         TimeDuration aDuration) {
+     PerfStats* singleton = GetSingleton();
+     auto idx = static_cast<MetricMask>(aMetric);
+-    singleton->mRecordedTimes[idx].fetch_add(aDuration.ToMilliseconds(),
+-                                             std::memory_order_relaxed);
++    AtomicDoubleFetchAdd(singleton->mRecordedTimes[idx],
++                         aDuration.ToMilliseconds());
+     ++singleton->mRecordedCounts[idx];
+   }
+ 
+@@ -241,8 +250,8 @@
+                                                MetricCounter aIncrementAmount) {
+     PerfStats* singleton = GetSingleton();
+     auto idx = static_cast<MetricMask>(aMetric);
+-    singleton->mRecordedTimes[idx].fetch_add(double(aIncrementAmount),
+-                                             std::memory_order_relaxed);
++    AtomicDoubleFetchAdd(singleton->mRecordedTimes[idx],
++                         double(aIncrementAmount));
+     ++singleton->mRecordedCounts[idx];
+   }
+ 
+--- a/mozglue/misc/Sprintf.h
++++ b/mozglue/misc/Sprintf.h
+@@ -48,8 +48,8 @@
+ }  // namespace mozilla
+ #  endif  // SPRINTF_H_USES_VSNPRINTF
+ 
+-MOZ_FORMAT_PRINTF(3, 0)
+ [[maybe_unused]]
++MOZ_FORMAT_PRINTF(3, 0)
+ static int VsprintfBuf(char* buffer, size_t bufsize, const char* format,
+                        va_list args) {
+   MOZ_ASSERT(format != buffer);
+@@ -66,8 +66,8 @@
+ #  endif
+ }
+ 
+-MOZ_FORMAT_PRINTF(3, 4)
+ [[maybe_unused]]
++MOZ_FORMAT_PRINTF(3, 4)
+ static int SprintfBuf(char* buffer, size_t bufsize, const char* format, ...) {
+   va_list args;
+   va_start(args, format);
+--- a/xpcom/threads/nsThreadUtils.h
++++ b/xpcom/threads/nsThreadUtils.h
+@@ -1004,8 +1004,14 @@
+   // This is good advice regardless of the types you're handling. Making it a
+   // dependent type so that the check only happens when this specialization is
+   // instantiated.
++  // OpenHarmony port: clang 15 (OHOS NDK) evaluates this dependent
++  // static_assert even in unevaluated contexts (upstream requires clang 17
++  // partly for this). Skip the trap for clang < 17; valid instantiations
++  // are unaffected.
++#if !defined(__clang__) || __clang_major__ >= 17
+   static_assert(!std::is_same_v<std::void_t<T>, void>,
+                 "please use a lambda function");
++#endif
+ };
+ 
+ // default impl.
+--- a/third_party/xsimd/include/xsimd/config/xsimd_cpu_features_arm.hpp
++++ b/third_party/xsimd/include/xsimd/config/xsimd_cpu_features_arm.hpp
+@@ -71,7 +71,10 @@
+ 
+     namespace detail
+     {
+-#if XSIMD_TARGET_ARM64 && (defined(__GNUC__) || defined(__clang__))
++// SVE codepath via this target attribute (rdvl rejected with "instruction
++// requires: sve or sme"); use the safe fallback that reports no SVE.
++#if XSIMD_TARGET_ARM64 && (defined(__GNUC__) || defined(__clang__)) && \
++    !defined(__OHOS__)
+         __attribute__((target("arch=armv8-a+sve"))) inline arm_reg64_t arm_rdvl_unsafe()
+         {
+             arm_reg64_t vl;
+--- a/toolkit/components/protobuf/src/google/protobuf/io/zero_copy_stream_impl.cc
++++ b/toolkit/components/protobuf/src/google/protobuf/io/zero_copy_stream_impl.cc
+@@ -58,7 +58,9 @@
+ // POSIX_CLOSE_RESTART needs to be provided (and the value defines the behavior
+ // of posix_close). We use it to decide if we can use posix_close.
+ int robust_close(int fd) {
+-#if defined(POSIX_CLOSE_RESTART)
++// POSIX_CLOSE_RESTART but does not provide posix_close(); plain close()
++// never restarts there, so the POSIX.1-2024 restart concern does not apply.
++#if defined(POSIX_CLOSE_RESTART) && !defined(__OHOS__)
+   return posix_close(fd, 0);
+ #else
+   return close(fd);
+--- a/toolkit/components/protobuf/src/google/protobuf/parse_context.h
++++ b/toolkit/components/protobuf/src/google/protobuf/parse_context.h
+@@ -405,10 +405,12 @@
+     ptr += round_down_size;
+     // TODO: b/496023113 - Remove hexagon once hexagon-clang handles it
+     // properly.
+-#if !defined(__APPLE__) && !defined(__hexagon__)
++    // the PROTOBUF_ALWAYS_INLINE_CALL-attributed call expression here (same
++    // clang bug family as Apple/Hexagon, upstream TODO b/496023113).
++#if !defined(__APPLE__) && !defined(__hexagon__) && !defined(__OHOS__)
+     // Working around clang issue on Apple and Hexagon.
+     PROTOBUF_ALWAYS_INLINE_CALL
+-#endif  // !__APPLE__ && !__hexagon__
++#endif  // !__APPLE__ && !__hexagon__ && !__OHOS__
+     sink.Flush(ptr);
+     size -= round_down_size;
+ 
+@@ -436,10 +438,11 @@
+       if (!peek_func(view)) return nullptr;
+       // TODO: b/496023113 - Remove hexagon once hexagon-clang handles it
+       // properly.
+-#if !defined(__APPLE__) && !defined(__hexagon__)
++      // Flush site above (upstream TODO b/496023113 bug family).
++#if !defined(__APPLE__) && !defined(__hexagon__) && !defined(__OHOS__)
+       // Working around clang issue on Apple and Hexagon.
+       PROTOBUF_ALWAYS_INLINE_CALL
+-#endif  // !__APPLE__ && !__hexagon__
++#endif  // !__APPLE__ && !__hexagon__ && !__OHOS__
+       sink.Append(view);
+ 
+       ptr += append_size;
+--- a/third_party/rust/authenticator/src/transport/linux/hidraw.rs
++++ b/third_party/rust/authenticator/src/transport/linux/hidraw.rs
+@@ -22,9 +22,14 @@
+ 
+ const HID_MAX_DESCRIPTOR_SIZE: usize = 4096;
+ 
+-#[cfg(not(target_env = "musl"))]
++// OpenHarmony port: the aarch64-unknown-linux-ohos Rust target is musl-based
++// but rustc reports target_env="ohos" (not "musl"), so the plain target_env
++// check does not trigger. OHOS libc's ioctl takes Ioctl = c_int, while the
++// _HIDIOCGRDESC* constants are u32/u64 — cast via c_int (bit pattern is
++// preserved at the syscall layer).
++#[cfg(not(any(target_env = "musl", target_env = "ohos")))]
+ type IocType = libc::c_ulong;
+-#[cfg(target_env = "musl")]
++#[cfg(any(target_env = "musl", target_env = "ohos"))]
+ type IocType = libc::c_int;
+ 
+ pub unsafe fn hidiocgrdescsize(
+--- a/third_party/rust/authenticator/.cargo-checksum.json
++++ b/third_party/rust/authenticator/.cargo-checksum.json
+@@ -1 +1 @@
+-{"files":{".clippy.toml":"86011295a6e2cea043b8002238f9c96b39f17aa8241aa079f44bb6e71eb62421",".flake8":"04f55f4a3c02b50dfa568ce4f7c6a47a9374b6483256811f8be702d1382576cd",".github/workflows/ci.yml":"3a1aa09efe0bd5c753e4f15208af4c92f3d98183884d3d29009ae2a55e4d8b02",".pre-commit-config.yaml":"b7920a17d5a378c7702f9c39bf5156bb8c4ea15d8691217e0a5a8e8f571b4cf7",".travis.yml":"883be088379477e7fa6f3d06b1c8d59dc41da61b6c15d2675c62113341e7b2d5","Cargo.toml":"f353bf644a8b9b297db07f2f39614070620dca9208e7ef32b568a0762052198d","Cross.toml":"8d132da818d48492aa9f4b78a348f0df3adfae45d988d42ebd6be8a5adadb6c3","LICENSE":"e866c8f5864d4cacfe403820e722e9dc03fe3c7565efa5e4dad9051d827bb92a","README.md":"c87d9c7cc44f1dd4ef861a3a9f8cd2eb68aedd3814768871f5fb63c2070806cd","build.rs":"856c5f20d2980f23852c2bcbcd7446adf2f1c13f9202d3d68875e4e4ea37b9de","examples/ctap2.rs":"358f8f991f3148f3e1a70fc174e6c452431c80439fa2720482a18896eaedaf86","examples/ctap2_discoverable_creds.rs":"cce9e91ad4ff85185deeb5072c3984c7817b2d88f837ebea0d44a37408e0b2b2","examples/interactive_management.rs":"edb54f210cce1853048f4fd6ca079676cf6d7033da9f6ca157f827e446806231","examples/prf.rs":"3530132576a03746bc606d8bbf5da52cbf593eebdf72dc7d59bceed8ee24280d","examples/reset.rs":"a8ffd75b248beeede129698f2c7bc971789fda0e6e8f66ac76cc2f8ae770432d","examples/set_pin.rs":"487298b9fc359d1d8d40ebe085d2fafb2ab2da29dacae2b6343d9837ae63d57c","examples/test_exclude_list.rs":"b0e98687f7e7031a537bd5fd938a9a148a6434366c1ebebc7a54192a85794733","rust-toolchain.toml":"873dc9b6e465280dba10a3d34e64ff09c00730e20aa412a01fcd48440b178c7a","rustfmt.toml":"ceb6615363d6fff16426eb56f5727f98a7f7ed459ba9af735b1d8b672e2c3b9b","src/authenticatorservice.rs":"59a43779765a7e40841b507eb2a23da0693e0fdfec85a0ffc4f99e66aa76391f","src/consts.rs":"44fb7c396dc87d1657d1feed08e956fc70608c0b06a034716b626419b442bcfe","src/crypto/der.rs":"7001646cf0f7421c3371f8864181049e8e2f9029676a1f37e7d02daca4d70974","src/crypto/dummy.rs":"cf31e3e6f96689e717e0079543cfd464acc3434e3c3ce2de3b3e9d4436b94164","src/crypto/mod.rs":"ce77127e0db4ce609f30a5c008d35a026ab2c14c24417416558eb4e56f011880","src/crypto/nss.rs":"5c8b772e0f66bf4a86389f305482f47c346271c3559796a2438b9893c8773f86","src/crypto/openssl.rs":"707fd2ae4bc6157b5fc76648a7780304b280c70a7a217c5b632481472375b5a4","src/crypto/rustcrypto.rs":"b6b7f10c1dce84e6198db6851ee8f1e7121c05df6df2de77777dfb8f4a01f9d9","src/ctap2/attestation.rs":"3129ca73f759addd09d8fbb192264ade30eb463fbb256283809e15e89b691cbb","src/ctap2/client_data.rs":"1b5ef05243ec5f5c2f3a06bf3ddbd39db9e2035a0898e2da348768d5e56311b7","src/ctap2/commands/authenticator_config.rs":"ae60b35ac9ff370388338aeef913e977b71269d4289d209f34d340f8ab6eaade","src/ctap2/commands/bio_enrollment.rs":"2b31e068975069364ee9523193e6087764b1d2ebc1585dde277bfd648fa4feb3","src/ctap2/commands/client_pin.rs":"057515ae9f8dce7742891e797be9f308f3d29ac3ac0c430e48fe8f138f995b4c","src/ctap2/commands/credential_management.rs":"f37ea8ff433e0f5576f49b0090f9e63830ff08830424590867b519165b81a5f9","src/ctap2/commands/get_assertion.rs":"f649b59812be1183a8d39f1849550ce1c5d01c43a728f8395c000dbd77f41283","src/ctap2/commands/get_info.rs":"43fc81dc2e2d156cc4fb140f9ca665f9d789d848d6c54ee8ce3f06cb0f11f55c","src/ctap2/commands/get_next_assertion.rs":"fb0edd201d90f5a706edf58cdea901f8783f882968a028b466892d0a38d10ffe","src/ctap2/commands/get_version.rs":"5008dec81581d0604e000bd6f2242db06fb550b220709f6e263a9bb340570921","src/ctap2/commands/large_blobs.rs":"2e76c6d52becc4160052f074d72d9127e62738429dcff62a5e868ee04c298e18","src/ctap2/commands/make_credentials.rs":"d3bbd0ebfc4fbd0d75617d0fe9ac27913d2f338d6f02722de3a59df8e35ba56d","src/ctap2/commands/mod.rs":"1c110d4a58a75c3f5b528c1a084cf9f951313be38fe04bfe956876076fc08a09","src/ctap2/commands/reset.rs":"610a1979d20e801cb2ac4a6efe15b40699d30a70ba8c3f834c0066da10af3637","src/ctap2/commands/selection.rs":"dd7d21bd063fd618a53fd64a4e88e41e9344f335dfbcec25f8a886b6c4da8e0c","src/ctap2/mod.rs":"a7ac98d21f3e73dd97532c03fd3daebd5e744d7a7628f7da42928234347e1a1c","src/ctap2/preflight.rs":"8b272fa8f79353858632572d04eb99006015a58acb56fd9ef03bf6a0c488b8ec","src/ctap2/server.rs":"3cfbbfa0e2a842a4e10c3b6564c5b6ad3d117a4e8328554553b94bdf53755fbd","src/ctap2/utils.rs":"a55dad1f5b7483e657c3a3bddbd3c3f42528a75a1b58c804c8e55a45ee691d0d","src/errors.rs":"0a18feb82ba00042367b9e13ccabdb513d81fd242ac152da452832dd829b0c86","src/lib.rs":"00f2bfd489f77d9f10711983d742148a037e5989d02a44a65ae0fd3cbbd34dc0","src/manager.rs":"b7106c82c62c8bb47d3ec979f3454e0fb04dae0b32d029624b23a880819b16a7","src/statecallback.rs":"6748b74341876d7698aa3b1a6c1de002a74e201375040397255445ff4a1d7982","src/statemachine.rs":"a9a64d9c781c3786401c8d55d1c6e4c639217193dd63ca19757f489949675b3e","src/status_update.rs":"445c0727d47b05de3cc7fde75f8c41bb72e1339c58991b96a81cd0e43a7b021b","src/transport/device_selector.rs":"0bd8ba200b94ee260c3adbb607ff0a85b3d038678a728a99c8a336fe83e23110","src/transport/errors.rs":"5af7cb8d22ffa63bf4264d182a0f54b9b3a2cc9d19d832b3495857229f9a2875","src/transport/freebsd/device.rs":"6bcf247a9ca5bc4ad162ef5f431ba0a0174a42606b81d26a3ec2045e73adf4b4","src/transport/freebsd/mod.rs":"42dcb57fbeb00140003a8ad39acac9b547062b8f281a3fa5deb5f92a6169dde6","src/transport/freebsd/monitor.rs":"a6b34af4dd2e357a5775b1f3a723766107c11ef98dba859b1188ed08e0e450a2","src/transport/freebsd/transaction.rs":"ec28475a70dded260f9a7908c7f88dd3771f5d64b9a5dda835411d13b713c39a","src/transport/freebsd/uhid.rs":"a194416a8bc5d428c337f8d96a2248769ca190810852bbe5ee686ab595d8eb4c","src/transport/hid.rs":"3b1e4c6a5f62faa59c964d910ad3fc5928c3e363c07c9a22cf6f43e730198a8f","src/transport/hidproto.rs":"518030d0f119891b422fbe4908628259b055dbab5315533a6bb8817720d491fd","src/transport/linux/device.rs":"206a5ae404590bc73acc03e22823ea4252848b5afab744a51f9630b0f1af813c","src/transport/linux/hidraw.rs":"7f49a34747b537aaf11bbf75a913f48ed47b2d8e6b40a05f2a301a7be0c84312","src/transport/linux/hidwrapper.h":"72785db3a9b27ea72b6cf13a958fee032af54304522d002f56322473978a20f9","src/transport/linux/hidwrapper.rs":"a8cc88cc9744395d3d0db175688f4d356a2adb82108bdf804dd892c1b893108f","src/transport/linux/ioctl_aarch64le.rs":"2d8b265cd39a9f46816f83d5a5df0701c13eb842bc609325bad42ce50add3bf0","src/transport/linux/ioctl_armle.rs":"2d8b265cd39a9f46816f83d5a5df0701c13eb842bc609325bad42ce50add3bf0","src/transport/linux/ioctl_loongarch64.rs":"2d8b265cd39a9f46816f83d5a5df0701c13eb842bc609325bad42ce50add3bf0","src/transport/linux/ioctl_mips64le.rs":"fbda309934ad8bda689cd4fb5c0ca696fe26dedb493fe9d5a5322c3047d474fd","src/transport/linux/ioctl_mipsbe.rs":"fbda309934ad8bda689cd4fb5c0ca696fe26dedb493fe9d5a5322c3047d474fd","src/transport/linux/ioctl_mipsle.rs":"fbda309934ad8bda689cd4fb5c0ca696fe26dedb493fe9d5a5322c3047d474fd","src/transport/linux/ioctl_powerpc64be.rs":"fbda309934ad8bda689cd4fb5c0ca696fe26dedb493fe9d5a5322c3047d474fd","src/transport/linux/ioctl_powerpc64le.rs":"fbda309934ad8bda689cd4fb5c0ca696fe26dedb493fe9d5a5322c3047d474fd","src/transport/linux/ioctl_powerpcbe.rs":"fbda309934ad8bda689cd4fb5c0ca696fe26dedb493fe9d5a5322c3047d474fd","src/transport/linux/ioctl_riscv64.rs":"2d8b265cd39a9f46816f83d5a5df0701c13eb842bc609325bad42ce50add3bf0","src/transport/linux/ioctl_s390xbe.rs":"2d8b265cd39a9f46816f83d5a5df0701c13eb842bc609325bad42ce50add3bf0","src/transport/linux/ioctl_sparc64.rs":"fbda309934ad8bda689cd4fb5c0ca696fe26dedb493fe9d5a5322c3047d474fd","src/transport/linux/ioctl_x86.rs":"2d8b265cd39a9f46816f83d5a5df0701c13eb842bc609325bad42ce50add3bf0","src/transport/linux/ioctl_x86_64.rs":"2d8b265cd39a9f46816f83d5a5df0701c13eb842bc609325bad42ce50add3bf0","src/transport/linux/mod.rs":"446e435126d2a58f167f648dd95cba28e8ac9c17f1f799e1eaeab80ea800fc57","src/transport/linux/monitor.rs":"9b9c92572c497f7362a4f91e9320c6822f49df5aebdf2ba79617cad6dbcde2ef","src/transport/linux/transaction.rs":"ec28475a70dded260f9a7908c7f88dd3771f5d64b9a5dda835411d13b713c39a","src/transport/macos/device.rs":"cef7cec681d9c777aac16e662bcbe8ff0d39efb2116086bf9f792945f1454c96","src/transport/macos/iokit.rs":"7dc4e7bbf8e42e2fcde0cee8e48d14d6234a5a910bd5d3c4e966d8ba6b73992f","src/transport/macos/mod.rs":"333e561554fc901d4f6092f6e4c85823e2b0c4ff31c9188d0e6d542b71a0a07c","src/transport/macos/monitor.rs":"e02288454bb4010e06b705d82646abddb3799f0cd655f574aa19f9d91485a4a2","src/transport/macos/transaction.rs":"9dcdebd13d5fd5a185b5ad777a80c825a6ba5e76b141c238aa115b451b9a72fa","src/transport/mock/device.rs":"75038e823ea67b38fa1bd7243f638da919ae5a78cfa099106f13f26c231f3d6b","src/transport/mock/mod.rs":"9c4c87efd19adddc1a91c699a6c328063cfbac5531b76346a5ff92e986aded8f","src/transport/mock/transaction.rs":"be3ed8c389dfa04122364b82515edd76fad6f5d5f72d15cacd45a84fb8397292","src/transport/mod.rs":"eb64a4bd622f7748c64250c3ff1ec6234c592ddf8d81cf65b23283df137f20e6","src/transport/netbsd/device.rs":"901837592ed1e8972294f2a75f7d80ec4335e384234b7328b1f7b6ac88873c4d","src/transport/netbsd/fd.rs":"5464019025d03ea2a39c82f76b238bbbdb0ea63f5a5fc7c9d974e235139cd53b","src/transport/netbsd/mod.rs":"b1c52aa29537330cebe67427062d6c94871cab2a9b0c04b2305d686f07e88fd5","src/transport/netbsd/monitor.rs":"fb2917e4ba53cc9867987a539061f82d011f4c6e478df1157d965d32df2eb922","src/transport/netbsd/transaction.rs":"ec28475a70dded260f9a7908c7f88dd3771f5d64b9a5dda835411d13b713c39a","src/transport/netbsd/uhid.rs":"d15be35e2413240066a8f086bb8846b08a6a92bf6a1941c3eec1329dd3a4f9ce","src/transport/openbsd/device.rs":"68c17e789c45a3d572d30d1d09b89128071170dab8798d335111c1e9ea1b3364","src/transport/openbsd/mod.rs":"514274d414042ff84b3667a41a736e78581e22fda87ccc97c2bc05617e381a30","src/transport/openbsd/monitor.rs":"2e0ba6ecc69b450be9cbfd21a7c65036ed2ce593b12363596d3eae0b5bfb79e8","src/transport/openbsd/transaction.rs":"ec28475a70dded260f9a7908c7f88dd3771f5d64b9a5dda835411d13b713c39a","src/transport/stub/device.rs":"d064faee6c5e4681e6b81878aa419de54c9df9a7eb805336d0cfda82318253d1","src/transport/stub/mod.rs":"6a7fec504a52d403b0241b18cd8b95088a31807571f4c0a67e4055afc74f4453","src/transport/stub/transaction.rs":"c9a3ade9562468163f28fd51e7ff3e0bf5854b7edade9e987000d11c5d0e62d2","src/transport/windows/device.rs":"c4aac2c7c86e220c12d6631987fe5be3b63a655b29817921e1bf84be2cc220dd","src/transport/windows/mod.rs":"218e7f2fe91ecb390c12bba5a5ffdad2c1f0b22861c937f4d386262e5b3dd617","src/transport/windows/monitor.rs":"95913d49e7d83482e420493d89b53ffceb6a49e646a87de934dff507b3092b4c","src/transport/windows/transaction.rs":"ec28475a70dded260f9a7908c7f88dd3771f5d64b9a5dda835411d13b713c39a","src/transport/windows/winapi.rs":"a15bc32c4aaebc6248acb841da776a327bd918524f2f2b739c7c9fd54e69dec3","src/u2ftypes.rs":"b9c96004c13a8c2cf510983bfb701909c8f5953dfbb5764040d54814bb05f370","src/util.rs":"bc45ec9a59302ec5cf9904b1b6fa734e6a5f9f886640571798b0ea170f20d4fa","testing/cross/powerpc64le-unknown-linux-gnu.Dockerfile":"d7463ff4376e3e0ca3fed879fab4aa975c4c0a3e7924c5b88aef9381a5d013de","testing/cross/x86_64-unknown-linux-gnu.Dockerfile":"11c79c04b07a171b0c9b63ef75fa75f33263ce76e3c1eda0879a3e723ebd0c24","testing/run_cross.sh":"cc2a7e0359f210eba2e7121f81eb8ab0125cea6e0d0f2698177b0fe2ad0c33d8"},"package":null}
+\ No newline at end of file
++{"files":{".clippy.toml":"86011295a6e2cea043b8002238f9c96b39f17aa8241aa079f44bb6e71eb62421",".flake8":"04f55f4a3c02b50dfa568ce4f7c6a47a9374b6483256811f8be702d1382576cd",".github/workflows/ci.yml":"3a1aa09efe0bd5c753e4f15208af4c92f3d98183884d3d29009ae2a55e4d8b02",".pre-commit-config.yaml":"b7920a17d5a378c7702f9c39bf5156bb8c4ea15d8691217e0a5a8e8f571b4cf7",".travis.yml":"883be088379477e7fa6f3d06b1c8d59dc41da61b6c15d2675c62113341e7b2d5","Cargo.toml":"f353bf644a8b9b297db07f2f39614070620dca9208e7ef32b568a0762052198d","Cross.toml":"8d132da818d48492aa9f4b78a348f0df3adfae45d988d42ebd6be8a5adadb6c3","LICENSE":"e866c8f5864d4cacfe403820e722e9dc03fe3c7565efa5e4dad9051d827bb92a","README.md":"c87d9c7cc44f1dd4ef861a3a9f8cd2eb68aedd3814768871f5fb63c2070806cd","build.rs":"856c5f20d2980f23852c2bcbcd7446adf2f1c13f9202d3d68875e4e4ea37b9de","examples/ctap2.rs":"358f8f991f3148f3e1a70fc174e6c452431c80439fa2720482a18896eaedaf86","examples/ctap2_discoverable_creds.rs":"cce9e91ad4ff85185deeb5072c3984c7817b2d88f837ebea0d44a37408e0b2b2","examples/interactive_management.rs":"edb54f210cce1853048f4fd6ca079676cf6d7033da9f6ca157f827e446806231","examples/prf.rs":"3530132576a03746bc606d8bbf5da52cbf593eebdf72dc7d59bceed8ee24280d","examples/reset.rs":"a8ffd75b248beeede129698f2c7bc971789fda0e6e8f66ac76cc2f8ae770432d","examples/set_pin.rs":"487298b9fc359d1d8d40ebe085d2fafb2ab2da29dacae2b6343d9837ae63d57c","examples/test_exclude_list.rs":"b0e98687f7e7031a537bd5fd938a9a148a6434366c1ebebc7a54192a85794733","rust-toolchain.toml":"873dc9b6e465280dba10a3d34e64ff09c00730e20aa412a01fcd48440b178c7a","rustfmt.toml":"ceb6615363d6fff16426eb56f5727f98a7f7ed459ba9af735b1d8b672e2c3b9b","src/authenticatorservice.rs":"59a43779765a7e40841b507eb2a23da0693e0fdfec85a0ffc4f99e66aa76391f","src/consts.rs":"44fb7c396dc87d1657d1feed08e956fc70608c0b06a034716b626419b442bcfe","src/crypto/der.rs":"7001646cf0f7421c3371f8864181049e8e2f9029676a1f37e7d02daca4d70974","src/crypto/dummy.rs":"cf31e3e6f96689e717e0079543cfd464acc3434e3c3ce2de3b3e9d4436b94164","src/crypto/mod.rs":"ce77127e0db4ce609f30a5c008d35a026ab2c14c24417416558eb4e56f011880","src/crypto/nss.rs":"5c8b772e0f66bf4a86389f305482f47c346271c3559796a2438b9893c8773f86","src/crypto/openssl.rs":"707fd2ae4bc6157b5fc76648a7780304b280c70a7a217c5b632481472375b5a4","src/crypto/rustcrypto.rs":"b6b7f10c1dce84e6198db6851ee8f1e7121c05df6df2de77777dfb8f4a01f9d9","src/ctap2/attestation.rs":"3129ca73f759addd09d8fbb192264ade30eb463fbb256283809e15e89b691cbb","src/ctap2/client_data.rs":"1b5ef05243ec5f5c2f3a06bf3ddbd39db9e2035a0898e2da348768d5e56311b7","src/ctap2/commands/authenticator_config.rs":"ae60b35ac9ff370388338aeef913e977b71269d4289d209f34d340f8ab6eaade","src/ctap2/commands/bio_enrollment.rs":"2b31e068975069364ee9523193e6087764b1d2ebc1585dde277bfd648fa4feb3","src/ctap2/commands/client_pin.rs":"057515ae9f8dce7742891e797be9f308f3d29ac3ac0c430e48fe8f138f995b4c","src/ctap2/commands/credential_management.rs":"f37ea8ff433e0f5576f49b0090f9e63830ff08830424590867b519165b81a5f9","src/ctap2/commands/get_assertion.rs":"f649b59812be1183a8d39f1849550ce1c5d01c43a728f8395c000dbd77f41283","src/ctap2/commands/get_info.rs":"43fc81dc2e2d156cc4fb140f9ca665f9d789d848d6c54ee8ce3f06cb0f11f55c","src/ctap2/commands/get_next_assertion.rs":"fb0edd201d90f5a706edf58cdea901f8783f882968a028b466892d0a38d10ffe","src/ctap2/commands/get_version.rs":"5008dec81581d0604e000bd6f2242db06fb550b220709f6e263a9bb340570921","src/ctap2/commands/large_blobs.rs":"2e76c6d52becc4160052f074d72d9127e62738429dcff62a5e868ee04c298e18","src/ctap2/commands/make_credentials.rs":"d3bbd0ebfc4fbd0d75617d0fe9ac27913d2f338d6f02722de3a59df8e35ba56d","src/ctap2/commands/mod.rs":"1c110d4a58a75c3f5b528c1a084cf9f951313be38fe04bfe956876076fc08a09","src/ctap2/commands/reset.rs":"610a1979d20e801cb2ac4a6efe15b40699d30a70ba8c3f834c0066da10af3637","src/ctap2/commands/selection.rs":"dd7d21bd063fd618a53fd64a4e88e41e9344f335dfbcec25f8a886b6c4da8e0c","src/ctap2/mod.rs":"a7ac98d21f3e73dd97532c03fd3daebd5e744d7a7628f7da42928234347e1a1c","src/ctap2/preflight.rs":"8b272fa8f79353858632572d04eb99006015a58acb56fd9ef03bf6a0c488b8ec","src/ctap2/server.rs":"3cfbbfa0e2a842a4e10c3b6564c5b6ad3d117a4e8328554553b94bdf53755fbd","src/ctap2/utils.rs":"a55dad1f5b7483e657c3a3bddbd3c3f42528a75a1b58c804c8e55a45ee691d0d","src/errors.rs":"0a18feb82ba00042367b9e13ccabdb513d81fd242ac152da452832dd829b0c86","src/lib.rs":"00f2bfd489f77d9f10711983d742148a037e5989d02a44a65ae0fd3cbbd34dc0","src/manager.rs":"b7106c82c62c8bb47d3ec979f3454e0fb04dae0b32d029624b23a880819b16a7","src/statecallback.rs":"6748b74341876d7698aa3b1a6c1de002a74e201375040397255445ff4a1d7982","src/statemachine.rs":"a9a64d9c781c3786401c8d55d1c6e4c639217193dd63ca19757f489949675b3e","src/status_update.rs":"445c0727d47b05de3cc7fde75f8c41bb72e1339c58991b96a81cd0e43a7b021b","src/transport/device_selector.rs":"0bd8ba200b94ee260c3adbb607ff0a85b3d038678a728a99c8a336fe83e23110","src/transport/errors.rs":"5af7cb8d22ffa63bf4264d182a0f54b9b3a2cc9d19d832b3495857229f9a2875","src/transport/freebsd/device.rs":"6bcf247a9ca5bc4ad162ef5f431ba0a0174a42606b81d26a3ec2045e73adf4b4","src/transport/freebsd/mod.rs":"42dcb57fbeb00140003a8ad39acac9b547062b8f281a3fa5deb5f92a6169dde6","src/transport/freebsd/monitor.rs":"a6b34af4dd2e357a5775b1f3a723766107c11ef98dba859b1188ed08e0e450a2","src/transport/freebsd/transaction.rs":"ec28475a70dded260f9a7908c7f88dd3771f5d64b9a5dda835411d13b713c39a","src/transport/freebsd/uhid.rs":"a194416a8bc5d428c337f8d96a2248769ca190810852bbe5ee686ab595d8eb4c","src/transport/hid.rs":"3b1e4c6a5f62faa59c964d910ad3fc5928c3e363c07c9a22cf6f43e730198a8f","src/transport/hidproto.rs":"518030d0f119891b422fbe4908628259b055dbab5315533a6bb8817720d491fd","src/transport/linux/device.rs":"206a5ae404590bc73acc03e22823ea4252848b5afab744a51f9630b0f1af813c","src/transport/linux/hidraw.rs":"9f2e39b573c88db08b5a06605f60afcc177a811ea98597c4b761df54544e2e4b","src/transport/linux/hidwrapper.h":"72785db3a9b27ea72b6cf13a958fee032af54304522d002f56322473978a20f9","src/transport/linux/hidwrapper.rs":"a8cc88cc9744395d3d0db175688f4d356a2adb82108bdf804dd892c1b893108f","src/transport/linux/ioctl_aarch64le.rs":"2d8b265cd39a9f46816f83d5a5df0701c13eb842bc609325bad42ce50add3bf0","src/transport/linux/ioctl_armle.rs":"2d8b265cd39a9f46816f83d5a5df0701c13eb842bc609325bad42ce50add3bf0","src/transport/linux/ioctl_loongarch64.rs":"2d8b265cd39a9f46816f83d5a5df0701c13eb842bc609325bad42ce50add3bf0","src/transport/linux/ioctl_mips64le.rs":"fbda309934ad8bda689cd4fb5c0ca696fe26dedb493fe9d5a5322c3047d474fd","src/transport/linux/ioctl_mipsbe.rs":"fbda309934ad8bda689cd4fb5c0ca696fe26dedb493fe9d5a5322c3047d474fd","src/transport/linux/ioctl_mipsle.rs":"fbda309934ad8bda689cd4fb5c0ca696fe26dedb493fe9d5a5322c3047d474fd","src/transport/linux/ioctl_powerpc64be.rs":"fbda309934ad8bda689cd4fb5c0ca696fe26dedb493fe9d5a5322c3047d474fd","src/transport/linux/ioctl_powerpc64le.rs":"fbda309934ad8bda689cd4fb5c0ca696fe26dedb493fe9d5a5322c3047d474fd","src/transport/linux/ioctl_powerpcbe.rs":"fbda309934ad8bda689cd4fb5c0ca696fe26dedb493fe9d5a5322c3047d474fd","src/transport/linux/ioctl_riscv64.rs":"2d8b265cd39a9f46816f83d5a5df0701c13eb842bc609325bad42ce50add3bf0","src/transport/linux/ioctl_s390xbe.rs":"2d8b265cd39a9f46816f83d5a5df0701c13eb842bc609325bad42ce50add3bf0","src/transport/linux/ioctl_sparc64.rs":"fbda309934ad8bda689cd4fb5c0ca696fe26dedb493fe9d5a5322c3047d474fd","src/transport/linux/ioctl_x86.rs":"2d8b265cd39a9f46816f83d5a5df0701c13eb842bc609325bad42ce50add3bf0","src/transport/linux/ioctl_x86_64.rs":"2d8b265cd39a9f46816f83d5a5df0701c13eb842bc609325bad42ce50add3bf0","src/transport/linux/mod.rs":"446e435126d2a58f167f648dd95cba28e8ac9c17f1f799e1eaeab80ea800fc57","src/transport/linux/monitor.rs":"9b9c92572c497f7362a4f91e9320c6822f49df5aebdf2ba79617cad6dbcde2ef","src/transport/linux/transaction.rs":"ec28475a70dded260f9a7908c7f88dd3771f5d64b9a5dda835411d13b713c39a","src/transport/macos/device.rs":"cef7cec681d9c777aac16e662bcbe8ff0d39efb2116086bf9f792945f1454c96","src/transport/macos/iokit.rs":"7dc4e7bbf8e42e2fcde0cee8e48d14d6234a5a910bd5d3c4e966d8ba6b73992f","src/transport/macos/mod.rs":"333e561554fc901d4f6092f6e4c85823e2b0c4ff31c9188d0e6d542b71a0a07c","src/transport/macos/monitor.rs":"e02288454bb4010e06b705d82646abddb3799f0cd655f574aa19f9d91485a4a2","src/transport/macos/transaction.rs":"9dcdebd13d5fd5a185b5ad777a80c825a6ba5e76b141c238aa115b451b9a72fa","src/transport/mock/device.rs":"75038e823ea67b38fa1bd7243f638da919ae5a78cfa099106f13f26c231f3d6b","src/transport/mock/mod.rs":"9c4c87efd19adddc1a91c699a6c328063cfbac5531b76346a5ff92e986aded8f","src/transport/mock/transaction.rs":"be3ed8c389dfa04122364b82515edd76fad6f5d5f72d15cacd45a84fb8397292","src/transport/mod.rs":"eb64a4bd622f7748c64250c3ff1ec6234c592ddf8d81cf65b23283df137f20e6","src/transport/netbsd/device.rs":"901837592ed1e8972294f2a75f7d80ec4335e384234b7328b1f7b6ac88873c4d","src/transport/netbsd/fd.rs":"5464019025d03ea2a39c82f76b238bbbdb0ea63f5a5fc7c9d974e235139cd53b","src/transport/netbsd/mod.rs":"b1c52aa29537330cebe67427062d6c94871cab2a9b0c04b2305d686f07e88fd5","src/transport/netbsd/monitor.rs":"fb2917e4ba53cc9867987a539061f82d011f4c6e478df1157d965d32df2eb922","src/transport/netbsd/transaction.rs":"ec28475a70dded260f9a7908c7f88dd3771f5d64b9a5dda835411d13b713c39a","src/transport/netbsd/uhid.rs":"d15be35e2413240066a8f086bb8846b08a6a92bf6a1941c3eec1329dd3a4f9ce","src/transport/openbsd/device.rs":"68c17e789c45a3d572d30d1d09b89128071170dab8798d335111c1e9ea1b3364","src/transport/openbsd/mod.rs":"514274d414042ff84b3667a41a736e78581e22fda87ccc97c2bc05617e381a30","src/transport/openbsd/monitor.rs":"2e0ba6ecc69b450be9cbfd21a7c65036ed2ce593b12363596d3eae0b5bfb79e8","src/transport/openbsd/transaction.rs":"ec28475a70dded260f9a7908c7f88dd3771f5d64b9a5dda835411d13b713c39a","src/transport/stub/device.rs":"d064faee6c5e4681e6b81878aa419de54c9df9a7eb805336d0cfda82318253d1","src/transport/stub/mod.rs":"6a7fec504a52d403b0241b18cd8b95088a31807571f4c0a67e4055afc74f4453","src/transport/stub/transaction.rs":"c9a3ade9562468163f28fd51e7ff3e0bf5854b7edade9e987000d11c5d0e62d2","src/transport/windows/device.rs":"c4aac2c7c86e220c12d6631987fe5be3b63a655b29817921e1bf84be2cc220dd","src/transport/windows/mod.rs":"218e7f2fe91ecb390c12bba5a5ffdad2c1f0b22861c937f4d386262e5b3dd617","src/transport/windows/monitor.rs":"95913d49e7d83482e420493d89b53ffceb6a49e646a87de934dff507b3092b4c","src/transport/windows/transaction.rs":"ec28475a70dded260f9a7908c7f88dd3771f5d64b9a5dda835411d13b713c39a","src/transport/windows/winapi.rs":"a15bc32c4aaebc6248acb841da776a327bd918524f2f2b739c7c9fd54e69dec3","src/u2ftypes.rs":"b9c96004c13a8c2cf510983bfb701909c8f5953dfbb5764040d54814bb05f370","src/util.rs":"bc45ec9a59302ec5cf9904b1b6fa734e6a5f9f886640571798b0ea170f20d4fa","testing/cross/powerpc64le-unknown-linux-gnu.Dockerfile":"d7463ff4376e3e0ca3fed879fab4aa975c4c0a3e7924c5b88aef9381a5d013de","testing/cross/x86_64-unknown-linux-gnu.Dockerfile":"11c79c04b07a171b0c9b63ef75fa75f33263ce76e3c1eda0879a3e723ebd0c24","testing/run_cross.sh":"cc2a7e0359f210eba2e7121f81eb8ab0125cea6e0d0f2698177b0fe2ad0c33d8"},"package":null}
+\ No newline at end of file
+--- a/third_party/rust/audio_thread_priority/src/rt_linux_native.rs
++++ b/third_party/rust/audio_thread_priority/src/rt_linux_native.rs
+@@ -78,7 +78,11 @@
+     /// struct, so no uninitialized padding bytes are ever read. Any trailing padding stays zero.
+     pub fn serialize(&self) -> [u8; std::mem::size_of::<Self>()] {
+         let thread_id = self.thread_id.to_ne_bytes();
+-        let pthread_id = self.pthread_id.to_ne_bytes();
++        // OpenHarmony port: OHOS libc defines pthread_t as `*mut c_void`
++        // (musl style), not the glibc integer type — raw pointers have no
++        // to_ne_bytes. Route through usize (same width on all supported
++        // targets).
++        let pthread_id = (self.pthread_id as usize).to_ne_bytes();
+         let pid = self.pid.to_ne_bytes();
+         let policy = self.policy.to_ne_bytes();
+         let priority = self.priority.to_ne_bytes();
+@@ -107,7 +111,10 @@
+         let mut src = bytes.iter().copied();
+         RtPriorityThreadInfoInternal {
+             thread_id: kernel_pid_t::from_ne_bytes(take(&mut src)),
+-            pthread_id: libc::pthread_t::from_ne_bytes(take(&mut src)),
++            // OpenHarmony port: pthread_t may be `*mut c_void` (OHOS libc) —
++            // reconstruct via usize and cast, matching serialize().
++            pthread_id: usize::from_ne_bytes(take::<{ std::mem::size_of::<libc::pthread_t>() }>(&mut src))
++                as libc::pthread_t,
+             pid: libc::pid_t::from_ne_bytes(take(&mut src)),
+             policy: libc::c_int::from_ne_bytes(take(&mut src)),
+             priority: libc::c_int::from_ne_bytes(take(&mut src)),
+--- a/third_party/rust/audio_thread_priority/.cargo-checksum.json
++++ b/third_party/rust/audio_thread_priority/.cargo-checksum.json
+@@ -1 +1 @@
+-{"files":{".cargo_vcs_info.json":"13629c1e0aabfcffbae3bddf6a472231b10f973817c0bd549f5e2782036184dd",".github/workflows/rust.yml":"f1ff0376f6d30c204620d50af9c60c4374b7e5001ad290e3bf3595925923f8f2","Cargo.lock":"fff166a1e4746a81e6b2b060692ed73790e8472e7c0526f60f2870baf5edb480","Cargo.toml":"ada29a3c844b5aaa099cea6854b1ca73cf98795ab52b8085c196c2931d08688d","Cargo.toml.orig":"6bdedb288e992ab55fb7d728a7941b1c85fb430c75c72fae685126b87c5f9372","LICENSE":"32ee9dbf6196874fc9d406c54a888a6c4cbb9aa4a7f35b46befeaff43a78fe85","Makefile":"0f9a771cfb30c7c4b9961d82fdca4e9e229a955bb2e636474a4101389e18e938","README.md":"c123692b3b50dd621b896a8269814d609cbf1e532b461bf4a77854ddd607eb7a","atp_test.cpp":"8075a040941a65fb9e3f7cbf0535853ca6661c3ac442ec35569b42b24bbec797","audio_thread_priority.h":"c32ac62eaa6b9482e5a56c407a47ec470ccadcdc8c95b06d38bd593987975a74","generate_osx_bindings.sh":"06e4e03450f788ced18d31fff5660919e6f6ec1119ddace363ffeb82f0518a71","src/lib.rs":"6e384fb8103be42882a162f22f5f7350a427ef797d895f662f54953dd9aea59b","src/rt_android.rs":"2e54e3ac527bef0c11790013c9399e1f388752a952af667c85da0f6f53eeb7c9","src/rt_linux.rs":"53204f6aa158b270a22b4099cde58558ec5ff96292ac8955581b4bcfbf3443d3","src/rt_linux_native.rs":"283ba4e200a1de707a4c336cae5d7f2fec9fc9c7a5a0794c286b4228bfe926b4","src/rt_mach.rs":"723e29ee7392b10c30f803b90a23ec6cd7a8aaaf6e81fe711e86cb6588a13ff0","src/rt_win.rs":"1743f579aea1b29940fee2f0652e23f76e08153ec7cbca621e5720d526e25b96"},"package":"e58c7a923538aa84eef9947d81924fb9f34d7db6004e179218ab57a7bb7700b6"}
+\ No newline at end of file
++{"files":{".cargo_vcs_info.json":"13629c1e0aabfcffbae3bddf6a472231b10f973817c0bd549f5e2782036184dd",".github/workflows/rust.yml":"f1ff0376f6d30c204620d50af9c60c4374b7e5001ad290e3bf3595925923f8f2","Cargo.lock":"fff166a1e4746a81e6b2b060692ed73790e8472e7c0526f60f2870baf5edb480","Cargo.toml":"ada29a3c844b5aaa099cea6854b1ca73cf98795ab52b8085c196c2931d08688d","Cargo.toml.orig":"6bdedb288e992ab55fb7d728a7941b1c85fb430c75c72fae685126b87c5f9372","LICENSE":"32ee9dbf6196874fc9d406c54a888a6c4cbb9aa4a7f35b46befeaff43a78fe85","Makefile":"0f9a771cfb30c7c4b9961d82fdca4e9e229a955bb2e636474a4101389e18e938","README.md":"c123692b3b50dd621b896a8269814d609cbf1e532b461bf4a77854ddd607eb7a","atp_test.cpp":"8075a040941a65fb9e3f7cbf0535853ca6661c3ac442ec35569b42b24bbec797","audio_thread_priority.h":"c32ac62eaa6b9482e5a56c407a47ec470ccadcdc8c95b06d38bd593987975a74","generate_osx_bindings.sh":"06e4e03450f788ced18d31fff5660919e6f6ec1119ddace363ffeb82f0518a71","src/lib.rs":"6e384fb8103be42882a162f22f5f7350a427ef797d895f662f54953dd9aea59b","src/rt_android.rs":"2e54e3ac527bef0c11790013c9399e1f388752a952af667c85da0f6f53eeb7c9","src/rt_linux.rs":"53204f6aa158b270a22b4099cde58558ec5ff96292ac8955581b4bcfbf3443d3","src/rt_linux_native.rs":"49343997af7dca0819c215eb0f273393f2c893a0849955f47a7f50aa1c9bac77","src/rt_mach.rs":"723e29ee7392b10c30f803b90a23ec6cd7a8aaaf6e81fe711e86cb6588a13ff0","src/rt_win.rs":"1743f579aea1b29940fee2f0652e23f76e08153ec7cbca621e5720d526e25b96"},"package":"e58c7a923538aa84eef9947d81924fb9f34d7db6004e179218ab57a7bb7700b6"}
+\ No newline at end of file

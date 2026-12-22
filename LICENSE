@@ -1,0 +1,24 @@
+Mozilla Public License Version 2.0
+==================================
+
+This Source Code Form is subject to the terms of the Mozilla Public License,
+v. 2.0. If a copy of the MPL was not distributed with this file, You can
+obtain one at https://mozilla.org/MPL/2.0/.
+
+The full text of the license is reproduced in licenses/firefox/MPL-2.0.txt.
+
+Why MPL-2.0
+-----------
+
+The porting glue in this repository (patches, build scripts, the HAP project
+shell and the native bridge) is written against Gecko and is distributed
+alongside it, so it uses the same licence as the engine it modifies.  MPL-2.0
+is file-level copyleft: modified upstream files keep their MPL terms, and the
+licence of the surrounding project is unaffected.
+
+Third-party components
+----------------------
+
+Every upstream dependency keeps its own licence.  The complete list, with
+versions and SPDX identifiers, is in README.md; the licence texts are in
+licenses/<component>/.

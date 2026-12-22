@@ -1,0 +1,30 @@
+# Downloaded and extracted upstream sources
+/deps/cache/
+/deps/src/
+
+# Build output
+/build/
+
+# HAP build artefacts
+/openharmony/hap/.hvigor/
+/openharmony/hap/.idea/
+/openharmony/hap/**/build/
+/openharmony/hap/**/.cxx/
+/openharmony/hap/**/.ohpm/
+/openharmony/hap/**/oh_modules/
+/openharmony/hap/oh_modules/
+/openharmony/hap/*.hap
+/openharmony/hap/*.hsp
+/openharmony/hap/*.har
+/openharmony/hap/*.log
+
+# Runtime library collection, filled by scripts/build-hap.sh
+/openharmony/hap/entry/src/main/cpp/libs/
+/openharmony/hap/entry/src/main/resources/rawfile/firefox-distro/
+
+# Python cache
+**/__pycache__/
+
+# Editor
+.vscode/
+*.swp

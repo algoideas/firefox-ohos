@@ -1,0 +1,21 @@
+# OpenHarmony build artifacts
+/.hvigor/
+/.idea/
+**/build/
+**/.cxx/
+**/.ohpm/
+**/oh_modules/
+*.hap
+*.hsp
+*.har
+*.log
+
+# Signing material (credentials)
+/signature/
+
+# Python cache
+**/__pycache__/
+
+# Editor
+.vscode/
+*.swp

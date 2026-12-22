@@ -1,0 +1,533 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Firefox for OpenHarmony <dev@firefox-ohos.invalid>
+Date: Thu, 1 Jan 2026 00:00:00 +0000
+Subject: [PATCH] browser: OpenHarmony UI adjustments
+
+---
+ 13 file(s) changed, 167 insertion(s)(+), 65 deletion(s)(-)
+
+--- a/browser/base/content/browser-commands.js
++++ b/browser/base/content/browser-commands.js
+@@ -237,19 +237,9 @@
+     let where = "tab";
+ 
+     if (event) {
+-      where = BrowserUtils.whereToOpenLink(event, false, true);
+-
+-      switch (where) {
+-        case "tab":
+-        case "tabshifted":
+-          // When accel-click or middle-click are used, open the new tab as
+-          // related to the current tab.
+-          relatedToCurrent = true;
+-          break;
+-        case "current":
+-          where = "tab";
+-          break;
+-      }
++      // Shift/Ctrl-click to "window"/"privatewindow", which would create an
++      // invisible toplevel and hijack input/blit routing. Always open a tab.
++      relatedToCurrent = true;
+     }
+ 
+     // A notification intended to be useful for modular peformance tracking
+@@ -580,11 +570,10 @@
+   },
+ 
+   downloadsUI() {
+-    if (PrivateBrowsingUtils.isWindowPrivate(window)) {
+-      openTrustedLinkIn("about:downloads", "tab");
+-    } else {
+-      PlacesCommandHook.showPlacesOrganizer("Downloads");
+-    }
++    // 承载 Library 独立窗口；上游 showPlacesOrganizer("Downloads") 在本端口
++    // 无可见结果（进程不崩、无面板）。与工具栏下载按钮保持一致，改为打开
++    // Downloads 面板（同一 DownloadsPanel，锚定在工具栏下载按钮）。
++    DownloadsPanel.showPanel();
+   },
+ 
+   forceEncodingDetection() {
+--- a/browser/base/content/browser-places.js
++++ b/browser/base/content/browser-places.js
+@@ -557,6 +557,20 @@
+    *                      AllBookmarks, History, Downloads.
+    */
+   showPlacesOrganizer(item) {
++    // toplevel that is never composited on the OHOS surface; worse, event
++    // and blit routing switch to the newest toplevel, freezing the visible
++    // window. The Library UI renders fine inside a normal tab.
++    let win = BrowserWindowTracker.getTopWindow();
++    if (win) {
++      // Pass the requested pane through the URL: a tab load has no
++      // window.arguments, so places.js falls back to AllBookmarks otherwise.
++      let url = "chrome://browser/content/places/places.xhtml";
++      if (item) {
++        url += "?item=" + encodeURIComponent(item);
++      }
++      win.openTrustedLinkIn(url, "tab", { relatedToCurrent: true });
++      return;
++    }
+     var organizer = Services.wm.getMostRecentWindow("Places:Organizer");
+     // Due to bug 528706, getMostRecentWindow can return closed windows.
+     if (!organizer || organizer.closed) {
+--- a/browser/base/content/browser-sets.js
++++ b/browser/base/content/browser-sets.js
+@@ -22,15 +22,10 @@
+       .addEventListener("command", event => {
+         switch (event.target.id) {
+           case "cmd_newNavigator":
+-            if (AIWindow.isDefaultWindow) {
+-              AIWindow.launchWindow(
+-                gBrowser?.selectedBrowser,
+-                true,
+-                "keyboard_shortcut"
+-              );
+-            } else {
+-              OpenBrowserWindow();
+-            }
++            // backed by a real ArkTS sub-window surface now, so restore the
++            // real "new window" command. If the sub-window path fails the
++            // invisible-toplevel guard is re-applied.
++            OpenBrowserWindow();
+             break;
+           case "cmd_handleBackspace":
+             BrowserCommands.handleBackspace();
+@@ -297,6 +292,8 @@
+             Sanitizer.showUI(window);
+             break;
+           case "Tools:PrivateBrowsing":
++            // §12.7–§12.15). A first click on the sub-window may be needed to
++            // make the OHOS WM composite its first frame (§12.13/§12.14).
+             OpenBrowserWindow({ private: true });
+             break;
+           case "Browser:Screenshot":
+@@ -416,6 +413,33 @@
+           break;
+       }
+     });
++
++    // Ctrl+F through nsICommandManager::DoCommand("cmd_find"), but cmd_find
++    // is a XUL <command> handled by mainCommandSet and has no nsIController,
++    // so DoCommand returned NS_ERROR_FAILURE. Register a controller on the
++    // chrome window that forwards to the same XUL command element.
++    const mainCommandController = {
++      supportsCommand(cmd) {
++        return (
++          cmd === "cmd_find" ||
++          cmd === "cmd_findAgain" ||
++          cmd === "cmd_findPrevious" ||
++          cmd === "cmd_findSelection"
++        );
++      },
++      isCommandEnabled(cmd) {
++        const el = document.getElementById(cmd);
++        return !!el && !el.hasAttribute("disabled");
++      },
++      doCommand(cmd) {
++        const el = document.getElementById(cmd);
++        if (el) {
++          el.dispatchEvent(new Event("command", { bubbles: true }));
++        }
++      },
++      onEvent() {},
++    };
++    window.controllers.insertControllerAt(0, mainCommandController);
+   },
+   { once: true }
+ );
+--- a/browser/components/customizableui/PanelMultiView.sys.mjs
++++ b/browser/components/customizableui/PanelMultiView.sys.mjs
+@@ -730,17 +730,10 @@
+           return false;
+         }
+ 
+-        if (
+-          options &&
+-          typeof options == "object" &&
+-          options.triggerEvent &&
+-          (options.triggerEvent.type == "keypress" ||
+-            options.triggerEvent.type == "keydown" ||
+-            options.triggerEvent?.inputSource ==
+-              MouseEvent.MOZ_SOURCE_KEYBOARD) &&
+-          this.openViews.length
+-        ) {
+-          // This was opened via the keyboard, so focus the first item.
++        // 焦点留在 chrome 文档). 本移植版中鼠标打开菜单后 DOM 焦点仍停留在
++        // content 文档, 方向键被派发到 content 而非 chrome, 菜单键盘导航失效.
++        // 改为总是聚焦首项, 把焦点拉回 chrome 文档, 使方向键可达菜单.
++        if (this.openViews.length) {
+           this.openViews[0].focusWhenActive = true;
+         }
+ 
+@@ -1093,7 +1086,11 @@
+     if (panelView.isOpenIn(this)) {
+       panelView.active = true;
+       if (panelView.focusWhenActive) {
+-        panelView.focusFirstNavigableElement(false, true);
++        // 元素 (= 首个菜单项). 原来用 Tab walker (false) 会聚焦到仅 Tab 可导航
++        // 的元素 (如 app 菜单顶部的 Sign in 链接), 而 keyNavigation 的方向键分支
++        // 对 tabOnly 元素直接 break, 导致 Down 键无法移动选中. 对齐 keyNavigation
++        // 的方向键处理 (moveSelection 用 #arrowNavigableWalker).
++        panelView.focusFirstNavigableElement(true, true);
+         panelView.focusWhenActive = false;
+       }
+       panelView.dispatchCustomEvent("ViewShown");
+@@ -1416,6 +1413,20 @@
+       }
+       case "popupshowing": {
+         this._viewContainer.setAttribute("panelopen", "true");
++        // 可能仍持有平台焦点 → OSK 激活 → 硬件按键被路由到 IME, chrome
++        // 菜单收不到 keydown. 主动 blur content 聚焦元素关 OSK, 让按键回到
++        // chrome 菜单. 页面随后的自动重聚焦由 C++ 焦点管理器在面板打开期间
++        // 拒绝 (见 nsFocusManager.cpp / nsWindow.cpp / nsXULPopupManager.cpp
++        try {
++          let gB = this.window.gBrowser;
++          let contentDoc = gB?.selectedBrowser?.contentDocument;
++          let focusedEl = contentDoc?.activeElement;
++          if (focusedEl && typeof focusedEl.blur === "function") {
++            focusedEl.blur();
++          } else {
++            gB?.selectedBrowser?.contentWindow?.blur();
++          }
++        } catch (e) {}
+         if (!this.node.hasAttribute("disablekeynav")) {
+           // We add the keydown handler on the root so that it handles key
+           // presses when a panel appears but doesn't get focus, as happens
+@@ -1761,14 +1772,16 @@
+       if (node.disabled) {
+         return NodeFilter.FILTER_REJECT;
+       }
++      // 对已渲染的 chrome 元素 (菜单项可见) 返回 false/0x0, 导致所有菜单项被拒
++      // 键盘导航失效. 改为强制刷新布局的查询, 使可见性/边界判定准确.
+       let visible = node.checkVisibility({
+         checkVisibilityCSS: true,
+-        flush: false,
++        flush: true,
+       });
+       if (!visible) {
+         return NodeFilter.FILTER_REJECT;
+       }
+-      let bounds = this._getBoundsWithoutFlushing(node);
++      let bounds = node.getBoundingClientRect();
+       if (bounds.width == 0 || bounds.height == 0) {
+         return NodeFilter.FILTER_REJECT;
+       }
+@@ -2010,6 +2023,16 @@
+       return;
+     }
+ 
++    // 初始聚焦、mousemove 触发 clearNavigation 清选中等), 而视觉高亮始终是 DOM
++    // 焦点. 每次 keydown 将 selectedElement 同步为实际焦点 (限面板内), 保证
++    // Enter/Space/方向键激活的总是当前高亮项. 同步必须在 shadowRoot 穿透之前:
++    // 穿透后的 shadow 内部元素 (如 moz-button 的 #main-button) 不在 walker 的
++    // light DOM 树中 (moveSelection 无法定位 → 方向键无法移动选中), 且 command
++    // 监听在宿主上 (无 composed 的合成 click 出不了 shadow 边界 → Enter 激活
++    if (focus && this.selectedElement !== focus) {
++      this.selectedElement = focus;
++    }
++
+     // Shadow roots may have inner focus
+     if (focus?.shadowRoot?.activeElement) {
+       focus = focus.shadowRoot.activeElement;
+@@ -2149,11 +2172,17 @@
+           target = button.buttonEl;
+           details.composed = true;
+         }
++
+         let dispEvent = new event.target.documentGlobal.MouseEvent(
+           "mousedown",
+           details
+         );
+         target.dispatchEvent(dispEvent);
++        dispEvent = new event.target.documentGlobal.MouseEvent(
++          "mouseup",
++          details
++        );
++        target.dispatchEvent(dispEvent);
+         // This event will trigger a command event too.
+         dispEvent = new event.target.documentGlobal.PointerEvent(
+           "click",
+@@ -2179,6 +2208,14 @@
+       let flag = byKey ? Services.focus.FLAG_BYKEY : 0;
+       Services.focus.setFocus(selected, flag);
+     }
++    // 而初始聚焦的首元素 (如同步横幅的 Sign in 链接) 与 #arrowNavigableWalker 的
++    // 首个可导航项可能不同, 导致 selectedElement 与 DOM 焦点错位一项——方向键
++    // 视觉高亮与 Enter 激活的 (selectedElement) 不是同一项. 这里让 selectedElement
++    // 始终跟随实际 DOM 焦点 (限面板内), 保证 Enter 激活的正是当前高亮项.
++    let active = this.document.activeElement;
++    if (active && active !== selected && this.node.contains(active)) {
++      this.selectedElement = active;
++    }
+   }
+ 
+   /**
+--- a/browser/components/DesktopActorRegistry.sys.mjs
++++ b/browser/components/DesktopActorRegistry.sys.mjs
+@@ -127,7 +127,8 @@
+     },
+     matches: ["about:logins", "about:logins?*", "about:loginsimportreport"],
+     allFrames: true,
+-    remoteTypes: ["privilegedabout"],
++    // 需要 AboutLogins actor 处理 AboutLoginsInit 等事件，否则登录列表空白。
++    remoteTypes: ["privilegedabout", "parent"],
+   },
+ 
+   AboutMessagePreview: {
+@@ -141,7 +142,7 @@
+       },
+     },
+     matches: ["about:messagepreview", "about:messagepreview?*"],
+-    remoteTypes: ["privilegedabout"],
++    remoteTypes: ["privilegedabout", "parent"],
+     enablePreference:
+       "browser.newtabpage.activity-stream.asrouter.devtoolsEnabled",
+   },
+@@ -159,7 +160,8 @@
+     },
+ 
+     matches: ["about:privatebrowsing*"],
+-    remoteTypes: ["privilegedabout"],
++    // 导出 PrivateBrowsing* 函数并处理搜索 handoff。
++    remoteTypes: ["privilegedabout", "parent"],
+   },
+ 
+   AboutProtections: {
+@@ -175,7 +177,7 @@
+     },
+ 
+     matches: ["about:protections", "about:protections?*"],
+-    remoteTypes: ["privilegedabout"],
++    remoteTypes: ["privilegedabout", "parent"],
+   },
+ 
+   AboutReader: {
+@@ -224,7 +226,7 @@
+       },
+     },
+     matches: ["about:welcome"],
+-    remoteTypes: ["privilegedabout"],
++    remoteTypes: ["privilegedabout", "parent"],
+ 
+     // See Bug 1618306
+     // Remove this preference check when we turn on separate about:welcome for all users.
+@@ -255,7 +257,7 @@
+     },
+     allFrames: true,
+     matches: ["about:aichatcontent"],
+-    remoteTypes: ["privilegedabout"],
++    remoteTypes: ["privilegedabout", "parent"],
+     enablePreference: "browser.smartwindow.enabled",
+   },
+ 
+@@ -290,7 +292,7 @@
+       },
+     },
+     matches: ["about:smartpage", "about:smartpage?*"],
+-    remoteTypes: ["privilegedabout"],
++    remoteTypes: ["privilegedabout", "parent"],
+     enablePreference: "browser.smartwindow.aitab.enabled",
+   },
+ 
+@@ -318,7 +320,7 @@
+     // These are only for development while about:smartwindowtasks registration lands
+     matches: ["about:smartwindowtasks"],
+     includeChrome: true,
+-    remoteTypes: ["privilegedabout"],
++    remoteTypes: ["privilegedabout", "parent"],
+     enablePreference: "browser.smartwindow.enabled",
+   },
+ 
+@@ -473,7 +475,10 @@
+       "about:privatebrowsing",
+       "about:test-about-content-search-ui",
+     ],
+-    remoteTypes: ["privilegedabout"],
++    // "parent")，原仅匹配 "privilegedabout" 导致 ContentSearch actor 不
++    // 实例化：newtab/隐私页搜索框收不到 GetEngine/CurrentEngine、l10n 占位
++    // 文本与图标不设置，点击也无法 handoff 到地址栏。
++    remoteTypes: ["privilegedabout", "parent"],
+   },
+ 
+   ContextMenu: {
+@@ -521,7 +526,7 @@
+       },
+     },
+     matches: ["about:keyboard"],
+-    remoteTypes: ["privilegedabout"],
++    remoteTypes: ["privilegedabout", "parent"],
+   },
+ 
+   DecoderDoctor: {
+@@ -823,7 +828,7 @@
+       },
+     },
+     matches: ["about:editprofile", "about:deleteprofile", "about:newprofile"],
+-    remoteTypes: ["privilegedabout"],
++    remoteTypes: ["privilegedabout", "parent"],
+   },
+ 
+   ThemePicker: {
+@@ -847,7 +852,7 @@
+       "about:home",
+       "about:welcome",
+     ],
+-    remoteTypes: ["privilegedabout"],
++    remoteTypes: ["privilegedabout", "parent"],
+   },
+ 
+   Prompt: {
+@@ -1009,7 +1014,7 @@
+       },
+     },
+     matches: ["about:smartformfillreview"],
+-    remoteTypes: ["privilegedabout"],
++    remoteTypes: ["privilegedabout", "parent"],
+     enablePreference: "browser.smartwindow.smartformfill.enabled",
+   },
+ 
+@@ -1047,7 +1052,7 @@
+       "about:newtab*",
+       "about:home*",
+     ],
+-    remoteTypes: ["privilegedabout"],
++    remoteTypes: ["privilegedabout", "parent"],
+   },
+ 
+   SwitchDocumentDirection: {
+--- a/browser/components/downloads/content/downloads.js
++++ b/browser/components/downloads/content/downloads.js
+@@ -385,7 +385,8 @@
+     // to the browser window when the panel closes automatically.
+     this.hidePanel();
+ 
+-    BrowserCommands.downloadsUI();
++    // hidePanel→showPanel 循环。下载历史改为在标签页打开 about:downloads。
++    openTrustedLinkIn("about:downloads", "tab");
+   },
+ 
+   // Internal functions
+--- a/browser/components/newtab/AboutNewTabRedirector.sys.mjs
++++ b/browser/components/newtab/AboutNewTabRedirector.sys.mjs
+@@ -507,7 +507,10 @@
+       // about:home?jscache from the AboutHomeStartupCache as a top-level
+       // load.
+       matches: ["about:home*", "about:newtab*"],
+-      remoteTypes: ["privilegedabout"],
++      // 父进程 (remoteType "parent")，原仅匹配 "privilegedabout" 导致
++      // AboutNewTab 窗口 actor 不实例化：RPMAddMessageListener 等未导出、
++      // Init/Load 消息未发送，activity-stream 收不到状态 → about:newtab 空白。
++      remoteTypes: ["privilegedabout", "parent"],
+     });
+     this.wrappedJSObject = this;
+   }
+--- a/browser/components/places/content/places.js
++++ b/browser/components/places/content/places.js
+@@ -184,6 +184,13 @@
+     var leftPaneSelection = "AllBookmarks"; // default to all-bookmarks
+     if (window.arguments && window.arguments[0]) {
+       leftPaneSelection = window.arguments[0];
++    } else {
++      // OHOS single-surface port: the organizer opens in a normal tab, where
++      // window.arguments is unavailable; accept ?item=History etc. instead.
++      let item = new URLSearchParams(window.location.search).get("item");
++      if (item) {
++        leftPaneSelection = item;
++      }
+     }
+ 
+     this.selectLeftPaneContainerByHierarchy(leftPaneSelection);
+--- a/browser/extensions/newtab/lib/ExternalComponentsFeed.sys.mjs
++++ b/browser/extensions/newtab/lib/ExternalComponentsFeed.sys.mjs
+@@ -75,7 +75,7 @@
+           },
+         },
+         matches: ["about:home", "about:newtab"],
+-        remoteTypes: ["privilegedabout"],
++        remoteTypes: ["privilegedabout", "parent"],
+       },
+     },
+   },
+--- a/browser/modules/URILoadingHelper.sys.mjs
++++ b/browser/modules/URILoadingHelper.sys.mjs
+@@ -530,6 +530,14 @@
+       return;
+     }
+ 
++    // window. A second toplevel is never composited on the OHOS surface and
++    // hijacks event/blit routing for the visible window. This covers content
++    // Shift+clicks, context-menu "open link in new/private window" and any
++    // other caller that resolves to a window; always use a tab instead.
++    if (where == "window" || where == "privatewindow") {
++      where = "tab";
++    }
++
+     // Establish which window we'll load the link in.
+     let w = this._resolveInitialTargetWindow(
+       where,
+--- a/browser/themes/shared/customizableui/panelUI-shared.css
++++ b/browser/themes/shared/customizableui/panelUI-shared.css
+@@ -3089,3 +3089,7 @@
+ #PanelUI-ipprotection-locations-header h1 {
+   font-size: var(--font-size-large);
+ }
++
++#appMenu-create-profile-button {
++  display: none;
++}
+--- a/toolkit/content/widgets/browser-custom-element.mjs
++++ b/toolkit/content/widgets/browser-custom-element.mjs
+@@ -1095,10 +1095,20 @@
+       // Initialize contentPrincipal to the about:blank principal for this loadcontext
+       let aboutBlank = Services.io.newURI("about:blank");
+       let ssm = Services.scriptSecurityManager;
+-      this._contentPrincipal = ssm.getLoadContextContentPrincipal(
+-        aboutBlank,
+-        this.loadContext
+-      );
++      // OHOS-FFX: construct() runs during custom-element upgrade, before the
++      // frame loader creates the docShell — this.loadContext (via frameLoader)
++      // is still null here, and getLoadContextContentPrincipal(NS_ENSURE_STATE)
++      // throws NS_ERROR_UNEXPECTED, aborting construct() so connectedCallback
++      // never runs and the frameLoader is never created (tab stays dead,
++      // startup page never loads). Fall back to a plain content principal.
++      if (this.loadContext) {
++        this._contentPrincipal = ssm.getLoadContextContentPrincipal(
++          aboutBlank,
++          this.loadContext
++        );
++      } else {
++        this._contentPrincipal = ssm.createContentPrincipal(aboutBlank, {});
++      }
+       this._contentPartitionedPrincipal = this._contentPrincipal;
+       // policyContainer for about:blank is null; if we ever change _contentPrincipal above,
+       // we should re-evaluate the policyContainer here.
+--- a/toolkit/modules/ActorManagerParent.sys.mjs
++++ b/toolkit/modules/ActorManagerParent.sys.mjs
+@@ -129,7 +129,7 @@
+     },
+ 
+     matches: ["about:certificate"],
+-    remoteTypes: ["privilegedabout"],
++    remoteTypes: ["privilegedabout", "parent"],
+   },
+ 
+   AboutHttpsOnlyError: {
+@@ -810,7 +810,7 @@
+       },
+     },
+     matches: ["about:pdf", "about:pdf?*", "about:pdf#*"],
+-    remoteTypes: ["privilegedabout"],
++    remoteTypes: ["privilegedabout", "parent"],
+   };
+ 
+   JSWINDOWACTORS.AboutTranslations = {
+@@ -826,7 +826,7 @@
+       },
+     },
+     matches: ["about:translations"],
+-    remoteTypes: ["privilegedabout"],
++    remoteTypes: ["privilegedabout", "parent"],
+   };
+ 
+   JSWINDOWACTORS.ColorPicker = {

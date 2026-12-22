@@ -1,0 +1,666 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Firefox for OpenHarmony <dev@firefox-ohos.invalid>
+Date: Thu, 1 Jan 2026 00:00:00 +0000
+Subject: [PATCH] security/sandbox: build the Chromium sandbox base with the OHOS NDK
+
+---
+ 15 file(s) changed, 202 insertion(s)(+), 60 deletion(s)(-)
+
+--- a/security/sandbox/chromium/base/containers/circular_deque.h
++++ b/security/sandbox/chromium/base/containers/circular_deque.h
+@@ -617,7 +617,8 @@
+   template <typename Range>
+     requires(std::ranges::input_range<Range>)
+   void assign_range(Range&& range) {
+-    reserve(std::ranges::distance(range));
++    // std::ranges::distance; use the iterator-based std::distance.
++    reserve(std::distance(std::begin(range), std::end(range)));
+     // SAFETY: begin() and end() produce iterators from the same container with
+     // begin <= end.
+     UNSAFE_BUFFERS(assign(std::ranges::begin(range), std::ranges::end(range)));
+@@ -1261,17 +1262,20 @@
+ // Implementations of base::Erase[If] (see base/stl_util.h).
+ template <class T, class Value>
+ size_t Erase(circular_deque<T>& container, const Value& value) {
+-  auto removed = std::ranges::remove(container, value);
+-  size_t num_removed = removed.size();
+-  container.erase(removed.begin(), removed.end());
++  // std::ranges::remove/remove_if; use iterator-based std::remove/remove_if
++  // and compute the removed count manually (ranges version returns a
++  // subrange).
++  auto removed_end = std::remove(container.begin(), container.end(), value);
++  size_t num_removed = static_cast<size_t>(container.end() - removed_end);
++  container.erase(removed_end, container.end());
+   return num_removed;
+ }
+ 
+ template <class T, class Predicate>
+ size_t EraseIf(circular_deque<T>& container, Predicate pred) {
+-  auto removed = std::ranges::remove_if(container, pred);
+-  size_t num_removed = removed.size();
+-  container.erase(removed.begin(), removed.end());
++  auto removed_end = std::remove_if(container.begin(), container.end(), pred);
++  size_t num_removed = static_cast<size_t>(container.end() - removed_end);
++  container.erase(removed_end, container.end());
+   return num_removed;
+ }
+ 
+--- a/security/sandbox/chromium/base/containers/contains.h
++++ b/security/sandbox/chromium/base/containers/contains.h
+@@ -36,7 +36,9 @@
+         "Error: About to perform linear search on an associative container. "
+         "Either use a more generic comparator (e.g. std::less<>) or, if a "
+         "linear search is desired, provide an explicit projection parameter.");
+-    return std::ranges::find(container, value) != std::ranges::end(container);
++    // std::ranges::find/end; use the iterator-based std::find.
++    return std::find(std::begin(container), std::end(container), value) !=
++           std::end(container);
+   }
+ }
+ 
+@@ -47,8 +49,11 @@
+ constexpr bool Contains(const Container& container,
+                         const Value& value,
+                         Proj proj) {
+-  return std::ranges::find(container, value, std::move(proj)) !=
+-         std::ranges::end(container);
++  // folded into the comparator, see above.
++  return std::find_if(std::begin(container), std::end(container),
++                      [&](const auto& element) {
++                        return std::invoke(std::move(proj), element) == value;
++                      }) != std::end(container);
+ }
+ 
+ }  // namespace base
+--- a/security/sandbox/chromium/base/containers/span.h
++++ b/security/sandbox/chromium/base/containers/span.h
+@@ -369,6 +369,38 @@
+ template <size_t N, size_t X>
+ concept FixedExtentConstructibleFromExtent = X == N || X == dynamic_extent;
+ 
++// std::ranges algorithms (copy/copy_backward/equal) and
++// std::lexicographical_compare_three_way; iterator-based equivalents for
++// internal use below. (Already inside namespace base::internal.)
++template <typename R, typename OutIt>
++constexpr auto ranges_copy(R&& r, OutIt out) {
++  return std::copy(std::begin(r), std::end(r), out);
++}
++template <typename R, typename OutIt>
++constexpr auto ranges_copy_backward(R&& r, OutIt out) {
++  return std::copy_backward(std::begin(r), std::end(r), out);
++}
++template <typename R1, typename R2>
++constexpr bool ranges_equal(R1&& r1, R2&& r2) {
++  return std::equal(std::begin(r1), std::end(r1), std::begin(r2),
++                    std::end(r2));
++}
++template <typename It1, typename It2>
++constexpr auto ranges_lexicographical_compare_three_way(It1 first1, It1 last1,
++                                                        It2 first2, It2 last2) {
++  for (; first1 != last1 && first2 != last2; ++first1, ++first2) {
++    const auto ordering = *first1 <=> *first2;
++    if (ordering != 0) {
++      return ordering;
++    }
++  }
++  if (first1 == last1 && first2 == last2) {
++    return std::strong_ordering::equal;
++  }
++  return first1 == last1 ? std::strong_ordering::less
++                         : std::strong_ordering::greater;
++}
++
+ // Computes a fixed extent if possible from a source container type `T`.
+ template <typename T>
+ inline constexpr size_t kComputedExtentImpl = dynamic_extent;
+@@ -387,9 +419,13 @@
+ //
+ // However, this is undesired here and inconsistent with subrange.size(). Thus
+ // we force the extent to be dynamic.
++// std::ranges::subrange entirely; skip this refinement (the primary
++// kComputedExtentImpl already yields dynamic_extent, matching the intent).
++#if !defined(__OHOS__)
+ template <typename I, typename S, std::ranges::subrange_kind K>
+ inline constexpr size_t kComputedExtentImpl<std::ranges::subrange<I, S, K>> =
+     dynamic_extent;
++#endif
+ 
+ template <typename T>
+ inline constexpr size_t kComputedExtent =
+@@ -605,9 +641,9 @@
+       // reinterpret_cast is the workaround.
+       if (reinterpret_cast<uintptr_t>(to_address(begin())) <=
+           reinterpret_cast<uintptr_t>(to_address(other.begin()))) {
+-        std::ranges::copy(other, begin());
++        internal::ranges_copy(other, begin());
+       } else {
+-        std::ranges::copy_backward(other, end());
++        internal::ranges_copy_backward(other, end());
+       }
+     }
+   }
+@@ -646,7 +682,7 @@
+                reinterpret_cast<uintptr_t>(to_address(other.begin())) ||
+            reinterpret_cast<uintptr_t>(to_address(begin())) >=
+                reinterpret_cast<uintptr_t>(to_address(other.end())));
+-    std::ranges::copy(other, begin());
++    internal::ranges_copy(other, begin());
+   }
+   template <typename R, size_t N = internal::kComputedExtent<R>>
+     requires(!std::is_const_v<element_type> && N == dynamic_extent &&
+@@ -801,7 +837,7 @@
+     requires(std::is_const_v<element_type> &&
+              std::equality_comparable<const element_type>)
+   {
+-    return std::ranges::equal(span<const element_type, extent>(lhs),
++    return internal::ranges_equal(span<const element_type, extent>(lhs),
+                               span<const element_type, extent>(rhs));
+   }
+   friend constexpr bool operator==(span lhs,
+@@ -809,7 +845,7 @@
+     requires(!std::is_const_v<element_type> &&
+              std::equality_comparable<const element_type>)
+   {
+-    return std::ranges::equal(span<const element_type, extent>(lhs), rhs);
++    return internal::ranges_equal(span<const element_type, extent>(lhs), rhs);
+   }
+   template <typename OtherElementType,
+             size_t OtherExtent,
+@@ -820,7 +856,7 @@
+   friend constexpr bool operator==(
+       span lhs,
+       span<OtherElementType, OtherExtent, OtherInternalPtrType> rhs) {
+-    return std::ranges::equal(span<const element_type, extent>(lhs),
++    return internal::ranges_equal(span<const element_type, extent>(lhs),
+                               span<const OtherElementType, OtherExtent>(rhs));
+   }
+ 
+@@ -836,8 +872,9 @@
+   {
+     const auto const_lhs = span<const element_type>(lhs);
+     const auto const_rhs = span<const element_type>(rhs);
+-    return std::lexicographical_compare_three_way(
+-        const_lhs.begin(), const_lhs.end(), const_rhs.begin(), const_rhs.end());
++    return internal::ranges_lexicographical_compare_three_way(
++        const_lhs.begin(), const_lhs.end(), const_rhs.begin(),
++        const_rhs.end());
+   }
+   friend constexpr auto operator<=>(span lhs,
+                                     span<const element_type, extent> rhs)
+@@ -857,8 +894,9 @@
+       span<OtherElementType, OtherExtent, OtherInternalPtrType> rhs) {
+     const auto const_lhs = span<const element_type>(lhs);
+     const auto const_rhs = span<const OtherElementType, OtherExtent>(rhs);
+-    return std::lexicographical_compare_three_way(
+-        const_lhs.begin(), const_lhs.end(), const_rhs.begin(), const_rhs.end());
++    return internal::ranges_lexicographical_compare_three_way(
++        const_lhs.begin(), const_lhs.end(), const_rhs.begin(),
++        const_rhs.end());
+   }
+ 
+   template <typename H>
+@@ -929,7 +967,8 @@
+     // constraints, so the iterator's requirement that begin <= current <= end
+     // is guaranteed to be true.
+     return UNSAFE_BUFFERS(iterator(
+-        typename iterator::AssumeValid(data(), data(), data() + extent)));
++        // initialization (P0960) needs clang 16.
++        typename iterator::AssumeValid{data(), data(), data() + extent}));
+   }
+   constexpr const_iterator cbegin() const noexcept {
+     return const_iterator(begin());
+@@ -944,8 +983,9 @@
+     // iterator constructor: `data() + extent` must not overflow given the above
+     // constraints, so the iterator's requirement that begin <= current <= end
+     // is guaranteed to be true.
+-    return UNSAFE_BUFFERS(iterator(typename iterator::AssumeValid(
+-        data(), data() + extent, data() + extent)));
++    return UNSAFE_BUFFERS(
++        iterator(typename iterator::AssumeValid{
++            data(), data() + extent, data() + extent}));
+   }
+   constexpr const_iterator cend() const noexcept {
+     return const_iterator(end());
+@@ -1123,9 +1163,9 @@
+       // reinterpret_cast is the workaround.
+       if (reinterpret_cast<uintptr_t>(to_address(begin())) <=
+           reinterpret_cast<uintptr_t>(to_address(other.begin()))) {
+-        std::ranges::copy(other, begin());
++        internal::ranges_copy(other, begin());
+       } else {
+-        std::ranges::copy_backward(other, end());
++        internal::ranges_copy_backward(other, end());
+       }
+     }
+   }
+@@ -1152,7 +1192,7 @@
+                reinterpret_cast<uintptr_t>(to_address(other.begin())) ||
+            reinterpret_cast<uintptr_t>(to_address(begin())) >=
+                reinterpret_cast<uintptr_t>(to_address(other.end())));
+-    std::ranges::copy(other, begin());
++    internal::ranges_copy(other, begin());
+   }
+ 
+   // Like `copy_from()`, but allows the source to be smaller than this span, and
+@@ -1302,7 +1342,7 @@
+     requires(std::is_const_v<element_type> &&
+              std::equality_comparable<const element_type>)
+   {
+-    return std::ranges::equal(span<const element_type>(lhs),
++    return internal::ranges_equal(span<const element_type>(lhs),
+                               span<const element_type>(rhs));
+   }
+   friend constexpr bool operator==(span lhs,
+@@ -1310,7 +1350,7 @@
+     requires(!std::is_const_v<element_type> &&
+              std::equality_comparable<const element_type>)
+   {
+-    return std::ranges::equal(span<const element_type>(lhs), rhs);
++    return internal::ranges_equal(span<const element_type>(lhs), rhs);
+   }
+   template <typename OtherElementType,
+             size_t OtherExtent,
+@@ -1320,7 +1360,7 @@
+   friend constexpr bool operator==(
+       span lhs,
+       span<OtherElementType, OtherExtent, OtherInternalPtrType> rhs) {
+-    return std::ranges::equal(span<const element_type>(lhs),
++    return internal::ranges_equal(span<const element_type>(lhs),
+                               span<const OtherElementType, OtherExtent>(rhs));
+   }
+ 
+@@ -1336,8 +1376,9 @@
+   {
+     const auto const_lhs = span<const element_type>(lhs);
+     const auto const_rhs = span<const element_type>(rhs);
+-    return std::lexicographical_compare_three_way(
+-        const_lhs.begin(), const_lhs.end(), const_rhs.begin(), const_rhs.end());
++    return internal::ranges_lexicographical_compare_three_way(
++        const_lhs.begin(), const_lhs.end(), const_rhs.begin(),
++        const_rhs.end());
+   }
+   friend constexpr auto operator<=>(span lhs,
+                                     span<const element_type, extent> rhs)
+@@ -1356,8 +1397,9 @@
+       span<OtherElementType, OtherExtent, OtherInternalPtrType> rhs) {
+     const auto const_lhs = span<const element_type>(lhs);
+     const auto const_rhs = span<const OtherElementType, OtherExtent>(rhs);
+-    return std::lexicographical_compare_three_way(
+-        const_lhs.begin(), const_lhs.end(), const_rhs.begin(), const_rhs.end());
++    return internal::ranges_lexicographical_compare_three_way(
++        const_lhs.begin(), const_lhs.end(), const_rhs.begin(),
++        const_rhs.end());
+   }
+ 
+   template <typename H>
+@@ -1410,7 +1452,8 @@
+     // constraints, so the iterator's requirement that begin <= current <= end
+     // is guaranteed to be true.
+     return UNSAFE_BUFFERS(iterator(
+-        typename iterator::AssumeValid(data(), data(), data() + size())));
++        // initialization (P0960) needs clang 16.
++        typename iterator::AssumeValid{data(), data(), data() + size()}));
+   }
+   constexpr const_iterator cbegin() const noexcept {
+     return const_iterator(begin());
+@@ -1425,8 +1468,9 @@
+     // iterator constructor: `data() + size()` must not overflow given the above
+     // constraints, so the iterator's requirement that begin <= current <= end
+     // is guaranteed to be true.
+-    return UNSAFE_BUFFERS(iterator(typename iterator::AssumeValid(
+-        data(), data() + size(), data() + size())));
++    return UNSAFE_BUFFERS(
++        iterator(typename iterator::AssumeValid{
++            data(), data() + size(), data() + size()}));
+   }
+   constexpr const_iterator cend() const noexcept {
+     return const_iterator(end());
+--- a/security/sandbox/chromium/base/functional/bind_internal.h
++++ b/security/sandbox/chromium/base/functional/bind_internal.h
+@@ -1501,12 +1501,14 @@
+           typename Param>
+ struct ParamCanBeBound {
+  private:
+-  using UnwrappedParam = BindArgument<i>::template ForwardedAs<
++  // dependent names (BindArgument<i> depends on template parameter i).
++  using UnwrappedParam = typename BindArgument<i>::template ForwardedAs<
+       Unwrapped>::template ToParamWithType<Param>;
+-  using ParamStorage = BindArgument<i>::template ToParamWithType<
++  using ParamStorage = typename BindArgument<i>::template ToParamWithType<
+       Param>::template StoredAs<Storage>;
+   using BoundStorage =
+-      BindArgument<i>::template BoundAs<Arg>::template StoredAs<Storage>;
++      typename BindArgument<i>::template BoundAs<Arg>::template StoredAs<
++          Storage>;
+ 
+   template <bool v = !UnwrappedParam::kRawPtr ||
+                      UnwrappedParam::kRawPtrMayBeDangling>
+--- a/security/sandbox/chromium/base/functional/function_ref.h
++++ b/security/sandbox/chromium/base/functional/function_ref.h
+@@ -64,7 +64,7 @@
+ template <typename R, typename... Args>
+ class FunctionRef<R(Args...)> {
+   template <typename Functor,
+-            typename RunType = internal::FunctorTraits<Functor>::RunType>
++            typename RunType = typename internal::FunctorTraits<Functor>::RunType>
+   static constexpr bool kCompatibleFunctor =
+       std::convertible_to<internal::ExtractReturnType<RunType>, R> &&
+       std::same_as<internal::ExtractArgs<RunType>, internal::TypeList<Args...>>;
+--- a/security/sandbox/chromium/base/numerics/safe_conversions_impl.h
++++ b/security/sandbox/chromium/base/numerics/safe_conversions_impl.h
+@@ -374,7 +374,8 @@
+ 
+ template <size_t Size, bool IsSigned>
+ using IntegerForDigitsAndSign =
+-    IntegerForDigitsAndSignImpl<Size, IsSigned>::type;
++    // dependent name.
++    typename IntegerForDigitsAndSignImpl<Size, IsSigned>::type;
+ 
+ // WARNING: We have no IntegerForSizeAndSign<16, *>. If we ever add one to
+ // support 128-bit math, then the ArithmeticPromotion template below will need
+@@ -438,7 +439,8 @@
+ };
+ 
+ template <typename Lhs, typename Rhs>
+-using BigEnoughPromotion = BigEnoughPromotionImpl<Lhs, Rhs>::type;
++using BigEnoughPromotion =
++    typename BigEnoughPromotionImpl<Lhs, Rhs>::type;
+ 
+ template <typename Lhs, typename Rhs>
+ inline constexpr bool kIsBigEnoughPromotionContained =
+@@ -482,7 +484,7 @@
+ 
+ template <typename Lhs, typename Rhs>
+ using FastIntegerArithmeticPromotion =
+-    FastIntegerArithmeticPromotionImpl<Lhs, Rhs>::type;
++    typename FastIntegerArithmeticPromotionImpl<Lhs, Rhs>::type;
+ 
+ template <typename Lhs, typename Rhs>
+ inline constexpr bool kIsFastIntegerArithmeticPromotionContained =
+@@ -496,7 +498,7 @@
+ template <typename T>
+   requires IntegralConstantLike<T>
+ struct ArithmeticOrIntegralConstant<T> {
+-  using type = T::value_type;
++  using type = typename T::value_type;
+ };
+ 
+ // Extracts the underlying type from an enum.
+@@ -558,7 +560,8 @@
+   using type = T;
+ };
+ template <typename T>
+-using UnderlyingType = UnderlyingTypeImpl<T>::type;
++using UnderlyingType =
++    typename UnderlyingTypeImpl<T>::type;
+ 
+ template <typename T>
+ inline constexpr bool kIsNumeric = std::is_arithmetic_v<UnderlyingType<T>>;
+--- a/security/sandbox/chromium/base/strings/cstring_view.h
++++ b/security/sandbox/chromium/base/strings/cstring_view.h
+@@ -416,7 +416,8 @@
+ 
+   // Compare two cstring views for equality, comparing the string contents.
+   friend constexpr bool operator==(basic_cstring_view l, basic_cstring_view r) {
+-    return std::ranges::equal(l, r);
++    // std::ranges::equal; use the iterator-based std::equal.
++    return std::equal(l.begin(), l.end(), r.begin(), r.end());
+   }
+ 
+   // Return an ordering between two cstring views, comparing the string
+@@ -426,8 +427,14 @@
+   // different strings can compare as equal.
+   friend constexpr std::weak_ordering operator<=>(basic_cstring_view l,
+                                                   basic_cstring_view r) {
+-    return std::lexicographical_compare_three_way(l.begin(), l.end(), r.begin(),
+-                                                  r.end());
++    // std::lexicographical_compare_three_way; element-wise <=> loop.
++    const size_t n = std::min(l.size(), r.size());
++    for (size_t i = 0; i < n; ++i) {
++      if (const auto ordering = l[i] <=> r[i]; ordering != 0) {
++        return ordering;
++      }
++    }
++    return l.size() <=> r.size();
+   }
+ 
+   // Implicitly converts from cstring_view to a non-NUL-terminated
+--- a/security/sandbox/chromium/base/strings/string_util.cc
++++ b/security/sandbox/chromium/base/strings/string_util.cc
+@@ -260,7 +260,8 @@
+ }
+ 
+ bool EqualsASCII(std::u16string_view str, std::string_view ascii) {
+-  return std::ranges::equal(ascii, str);
++  // std::ranges::equal; use the iterator-based std::equal.
++  return std::equal(ascii.begin(), ascii.end(), str.begin(), str.end());
+ }
+ 
+ bool StartsWith(std::string_view str,
+--- a/security/sandbox/chromium/base/strings/string_util_impl_helpers.h
++++ b/security/sandbox/chromium/base/strings/string_util_impl_helpers.h
+@@ -245,8 +245,12 @@
+ constexpr bool StartsWithT(T str, T search_for, CompareCase case_sensitivity) {
+   return case_sensitivity == CompareCase::SENSITIVE
+              ? str.starts_with(search_for)
+-             : std::ranges::equal(str.substr(0, search_for.size()), search_for,
+-                                  {}, lower, lower);
++             // lacks std::ranges::equal; fold the projections into the
++             // comparator for the iterator-based std::equal.
++             : std::equal(str.substr(0, search_for.size()).begin(),
++                          str.substr(0, search_for.size()).end(),
++                          search_for.begin(), search_for.end(),
++                          [](auto a, auto b) { return lower(a) == lower(b); });
+ }
+ 
+ template <typename T, typename CharT = typename T::value_type>
+@@ -254,8 +258,11 @@
+   return case_sensitivity == CompareCase::SENSITIVE
+              ? str.ends_with(search_for)
+              : (search_for.size() <= str.size() &&
+-                std::ranges::equal(str.substr(str.size() - search_for.size()),
+-                                   search_for, {}, lower, lower));
++                // see StartsWithT above.
++                std::equal(str.substr(str.size() - search_for.size()).begin(),
++                           str.substr(str.size() - search_for.size()).end(),
++                           search_for.begin(), search_for.end(),
++                           [](auto a, auto b) { return lower(a) == lower(b); }));
+ }
+ 
+ // A Matcher for DoReplaceMatchesAfterOffset() that matches substrings.
+@@ -588,9 +595,12 @@
+           const size_t index = static_cast<size_t>(*i - '1');
+           if (offsets) {
+             ReplacementOffset r_offset(index, formatted.size());
+-            r_offsets.insert(std::ranges::upper_bound(r_offsets, r_offset,
+-                                                      &CompareParameter),
+-                             r_offset);
++            // lacks std::ranges::upper_bound; use the iterator-based
++            // std::upper_bound (same comp(value, element) argument order).
++            r_offsets.insert(
++                std::upper_bound(r_offsets.begin(), r_offsets.end(), r_offset,
++                                 &CompareParameter),
++                r_offset);
+           }
+           if (index < substitutions) {
+             formatted.append(subst.at(index));
+--- a/security/sandbox/chromium/base/strings/string_util_internal.h
++++ b/security/sandbox/chromium/base/strings/string_util_internal.h
+@@ -56,9 +56,11 @@
+ template <typename CharT, typename CharU>
+ inline bool EqualsCaseInsensitiveASCIIT(std::basic_string_view<CharT> a,
+                                         std::basic_string_view<CharU> b) {
+-  return std::ranges::equal(a, b, [](auto lhs, auto rhs) {
+-    return ToLowerASCII(lhs) == ToLowerASCII(rhs);
+-  });
++  // std::ranges::equal; use the iterator-based std::equal.
++  return std::equal(a.begin(), a.end(), b.begin(), b.end(),
++                    [](auto lhs, auto rhs) {
++                      return ToLowerASCII(lhs) == ToLowerASCII(rhs);
++                    });
+ }
+ 
+ }  // namespace base::internal
+--- a/security/sandbox/linux/SandboxInfo.cpp
++++ b/security/sandbox/linux/SandboxInfo.cpp
+@@ -41,10 +41,16 @@
+ namespace mozilla {
+ 
+ static bool HasSeccompBPF() {
++#ifdef __OHOS__
++  // OpenHarmony: seccomp-bpf policy differs from Linux desktop; skip
++  // the prctl(PR_SET_SECCOMP) probe to avoid SIGSYS during static init.
++  return false;
++#else
+   // Allow simulating the absence of seccomp-bpf support, for testing.
+   if (getenv("MOZ_FAKE_NO_SANDBOX")) {
+     return false;
+   }
++#endif
+ 
+   // Valgrind and the sandbox don't interact well, probably because Valgrind
+   // does various system calls which aren't allowed, even if Firefox itself
+@@ -69,6 +75,10 @@
+ }
+ 
+ static bool HasSeccompTSync() {
++#ifdef __OHOS__
++  // OpenHarmony: no thread-sync seccomp support.
++  return false;
++#else
+   // Similar to above, but for thread-sync mode.  See also Chromium's
+   // sandbox::SandboxBPF::SupportsSeccompThreadFilterSynchronization
+   if (getenv("MOZ_FAKE_NO_SECCOMP_TSYNC")) {
+@@ -81,9 +91,14 @@
+                         " nullptr) didn't fail");
+   MOZ_DIAGNOSTIC_ASSERT(errno == EFAULT || errno == EINVAL || errno == ENOSYS);
+   return rv == -1 && errno == EFAULT;
++#endif
+ }
+ 
+ static bool HasUserNamespaceSupport() {
++#ifdef __OHOS__
++  // OpenHarmony: /proc/self/ns/* not exposed the same way; skip probe.
++  return false;
++#else
+   // Note: the /proc/<pid>/ns/* files track setns(2) support, which in
+   // some cases (e.g., pid) significantly postdates kernel support for
+   // the namespace type, so in general this type of check could be a
+@@ -106,9 +121,18 @@
+     }
+   }
+   return true;
++#endif
+ }
+ 
+ static bool CanCreateUserNamespace() {
++#ifdef __OHOS__
++  // OpenHarmony: syscall(__NR_clone, SIGCHLD | CLONE_NEWUSER, ...) is
++  // blocked by seccomp (SIGSYS, syscall 220). The Mozilla seccomp-bpf
++  // sandbox is not used on OpenHarmony, so short-circuit to false.
++  // This prevents the static initializer SandboxInfo::sSingleton
++  // from triggering SIGSYS during dlopen of libmozsandbox.so.
++  return false;
++#else
+   // Unfortunately, the only way to verify that this process can
+   // create a new user namespace is to actually create one; because
+   // this process's namespaces shouldn't be side-effected (yet), it's
+@@ -180,6 +204,7 @@
+   }
+   setenv(kCacheEnvName, "1", 1);
+   return true;
++#endif
+ }
+ 
+ /* static */
+--- a/security/sandbox/common/SandboxUtils.sys.mjs
++++ b/security/sandbox/common/SandboxUtils.sys.mjs
+@@ -77,6 +77,19 @@
+    *        The window where the notification will be displayed.
+    */
+   maybeWarnAboutDisabledContentSandbox(aWindow) {
++    // OHOS (and any Linux without unprivileged user namespaces): a content
++    // sandbox level of 0 is a platform constraint (no process sandboxing is
++    // possible without user namespaces), not a user configuration mistake.
++    // The missing-user-namespaces notification
++    // (maybeWarnAboutMissingUserNamespaces) is the designated report for
++    // that state; avoid the second, non-dismissible warning on top of it.
++    if (
++      AppConstants.platform === "linux" &&
++      !Services.sysinfo.getPropertyAsBool("hasUserNamespaces")
++    ) {
++      return;
++    }
++
+     const sandboxSettings = Cc[
+       "@mozilla.org/sandbox/sandbox-settings;1"
+     ].getService(Ci.mozISandboxSettings);
+--- a/ipc/glue/GeckoChildProcessHost.cpp
++++ b/ipc/glue/GeckoChildProcessHost.cpp
+@@ -27,6 +27,11 @@
+ #include "GeckoProfiler.h"
+ #include "MainThreadUtils.h"
+ #include "mozilla/Preferences.h"
++
++#ifdef __OHOS__
++// OpenHarmony: fork() restricted in sandbox, force single-process
++#  define OHOS_FORCE_SINGLE_PROCESS 1
++#endif
+ #include "mozilla/Sprintf.h"
+ #include "nsXPCOMPrivate.h"
+ #include "prenv.h"
+--- a/mozglue/interposers/pthread_atfork_interposer.cpp
++++ b/mozglue/interposers/pthread_atfork_interposer.cpp
+@@ -173,6 +173,17 @@
+ #  else
+ __attribute__((used)) __attribute__((constructor)) void pthread_atfork_setup(
+     void) {
++#ifdef __OHOS__
++  // OpenHarmony cannot fork/exec the firefox binary, so the forkserver and
++  // the pthread_atfork interposition are never actually used. On the OHOS
++  // musl loader, dlsym(RTLD_NEXT, "pthread_atfork") returns NULL, which
++  // get_real_symbol() would turn into a MOZ_CRASH at libxul load time
++  // (SIGSEGV@0x0 during dlopen, reproduced on OrangePi 5B). Leave the real
++  // handler null; the interposer only ever invokes it during a fork, which
++  // never happens on OHOS.
++  real_pthread_atfork = nullptr;
++  return;
++#else
+   real_pthread_atfork = GET_REAL_SYMBOL(pthread_atfork);
+ 
+   if (notReadyCount > 0) {
+@@ -182,6 +193,7 @@
+                           mozPthreadHandlers.handlers[i][idxPostForkChild]);
+     }
+   }
++#endif
+ }
+ #  endif
+ 
+--- a/memory/build/mozjemalloc.cpp
++++ b/memory/build/mozjemalloc.cpp
+@@ -4546,7 +4546,7 @@
+ #  include <dlfcn.h>
+ #endif
+ 
+-#if defined(__GLIBC__) && !defined(__UCLIBC__)
++#if defined(__GLIBC__) && !defined(__UCLIBC__) && !defined(__OHOS__)
+ // glibc provides the RTLD_DEEPBIND flag for dlopen which can make it possible
+ // to inconsistently reference libc's malloc(3)-compatible functions
+ // (bug 493541).
+@@ -4554,6 +4554,15 @@
+ // These definitions interpose hooks in glibc.  The functions are actually
+ // passed an extra argument for the caller return address, which will be
+ // ignored.
++//
++// OpenHarmony musl: we deliberately skip the __malloc_hook/__realloc_hook/
++// __free_hook/__memalign_hook registration. musl's libc-internal callers
++// (emutls_get_address, pthread_key_create, etc.) invoke malloc, and on
++// .init_array those would re-enter jemalloc malloc_init before jemalloc is
++// ready — causing either non-recursive mutex self-deadlock (appfreeze) or
++// stack-exhaustion SIGSEGV (SEGV_MAPERR). Letting musl-internal malloc
++// stay on musl's own allocator breaks the re-entry; Gecko code still gets
++// jemalloc via explicit moz_xmalloc symbols.
+ 
+ extern "C" {
+ MOZ_EXPORT void (*__free_hook)(void*) = free_impl;

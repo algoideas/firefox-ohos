@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Firefox for OpenHarmony <dev@firefox-ohos.invalid>
+Date: Thu, 1 Jan 2026 00:00:00 +0000
+Subject: [PATCH] libffi: export the public API with default visibility
+
+libffi leaves FFI_API empty on non-Windows hosts, so exported symbols
+inherit whatever visibility the compiler was given.  OpenHarmony builds
+use -fvisibility=hidden (directly, or inherited from a meson subproject
+parent), which would hide every ffi_* symbol from glib and from every
+other consumer.  Mark the public API explicitly instead.
+
+---
+ 1 file changed, 1 insertions(+), 1 deletions(-)
+
+diff --git a/libffi/include/ffi.h.in b/libffi/include/ffi.h.in
+--- a/libffi/include/ffi.h.in
++++ b/libffi/include/ffi.h.in
+@@ -148,8 +148,8 @@
+ # else  /* Importing libffi.DLL */
+ #  define FFI_API __declspec(dllimport)
+ # endif
+ #else
+-# define FFI_API
++# define FFI_API __attribute__((visibility("default")))
+ #endif
+ 
+ /* The externally visible type declarations also need the MSVC DLL
+
+-- 
+2.39.0

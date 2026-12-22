@@ -1,0 +1,43 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Bridge Test</title>
+<style>
+html,body{margin:0;padding:0;font-family:sans-serif;background:#fff}
+#dl{display:block;position:absolute;left:0;top:0;width:640px;height:200px;background:#cfe8cf;font-size:32px}
+#f{position:absolute;left:0;top:220px;width:640px;height:80px;font-size:28px}
+#out{position:absolute;left:0;top:320px;color:#0a0;font-size:24px}
+#fm{position:absolute;left:0;top:400px;width:640px;height:80px;font-size:28px}
+#outm{position:absolute;left:0;top:500px;color:#08a;font-size:24px}
+#fa{position:absolute;left:0;top:580px;width:640px;height:80px;font-size:28px}
+#outa{position:absolute;left:0;top:680px;color:#8a0;font-size:24px}
+#fd{position:absolute;left:0;top:740px;width:640px;height:80px;font-size:28px}
+#outd{position:absolute;left:0;top:840px;color:#08a;font-size:24px}
+</style></head>
+<body>
+<a id="dl" download="dl-test.txt" href="data:text/plain,hello-system-download">DOWNLOAD-TEST</a>
+<input type="file" id="f">
+<div id="out">no-file</div>
+<input type="file" id="fm" multiple>
+<div id="outm">no-multi</div>
+<input type="file" id="fa" accept=".bin">
+<div id="outa">no-accept</div>
+<input type="file" id="fd" webkitdirectory>
+<div id="outd">no-dir</div>
+<script>
+dl.onclick=function(){document.title='DL-CLICKED';};
+f.onchange=function(){var x=f.files&&f.files[0];
+  out.textContent=x?(x.name+' '+(x.size||0)+'B'):'none';
+  document.title=x?('PICKED:'+x.name+' '+x.size):'PICKED-none';};
+fm.onchange=function(){var fs=fm.files||[], names=[], i;
+  for(i=0;i<fs.length;i++){names.push(fs[i].name);}
+  outm.textContent=fs.length+' file(s): '+names.join(', ');
+  document.title='MULTI:'+fs.length+':'+names.join(',');};
+fa.onchange=function(){var x=fa.files&&fa.files[0];
+  outa.textContent=x?x.name:'none';
+  document.title=x?('ACCEPT:'+x.name+' '+x.size):'ACCEPT-none';};
+fd.onchange=function(){var fs=fd.files||[], names=[], i;
+  for(i=0;i<fs.length && i<8;i++){names.push(fs[i].name);}
+  outd.textContent=fs.length+' entries: '+names.join(', ');
+  document.title='DIR:'+fs.length+':'+names.join(',');};
+document.title='Bridge Test';
+</script>
+</body></html>

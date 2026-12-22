@@ -1,0 +1,13 @@
+{
+  "modelVersion": "5.0.0",
+  "name": "Firefox",
+  "version": "158.0.0",
+  "description": "OpenHarmony port of Firefox (Gecko engine)",
+  "main": "",
+  "author": "mozilla-ohos port",
+  "license": "MPL-2.0",
+  "dependencies": {},
+  "devDependencies": {
+    "@ohos/hypium": "1.0.21"
+  }
+}

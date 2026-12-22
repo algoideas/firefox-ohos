@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Firefox for OpenHarmony <dev@firefox-ohos.invalid>
+Date: Thu, 1 Jan 2026 00:00:00 +0000
+Subject: [PATCH] fribidi: do not force -ansi on the C compiler
+
+fribidi adds -ansi whenever the compiler identifies itself as gcc and
+accepts the flag.  The OpenHarmony NDK compiler is clang, which reports
+itself as gcc-compatible and does accept -ansi, but the flag implies
+-std=c90 and conflicts with the C99 constructs fribidi relies on.  Drop
+the probe so the flag is never added.
+
+---
+ fribidi-1.0.16/meson.build | 4 -
+ 1 file changed, 0 insertions(+), 4 deletions(-)
+
+--- a/fribidi/meson.build
++++ b/fribidi/meson.build
+@@ -21,10 +21,6 @@
+ # C compiler. This is the cross compiler if we're cross-compiling
+ cc = meson.get_compiler('c')
+ 
+-if cc.get_id() == 'gcc' and cc.has_argument('-ansi')
+-  add_project_arguments('-ansi', language: 'c')
+-endif
+-
+ # Handle symbol visibility for Windows
+ fribidi_static_cargs = []
+ fribidi_build_cargs = []
+-- 
+2.39.0

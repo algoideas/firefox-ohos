@@ -1,0 +1,317 @@
+# =============================================================================
+# Firefox for OpenHarmony — dependency manifest (single source of truth)
+# =============================================================================
+# Read by scripts/fetch-deps.sh, which downloads every upstream source at a
+# pinned version into deps/src/.  The repository itself never stores upstream
+# source trees, build output or prebuilt libraries.
+#
+# Fields
+#   name     identifier; also the directory name under deps/src/
+#   version  version string
+#   kind     tar | zip | patch
+#              tar   — extract into deps/src/<name>/ (strip one top dir)
+#              zip   — extract into deps/src/<name>/ (strip one top dir)
+#              patch — keep the file as deps/src/<name>.patch (no extraction)
+#   file     name the download is saved under (deps/cache/<file>)
+#   url      primary download URL
+#   mirror   fallback URL, used when the primary fails
+#   sha256   SHA-256 of the downloaded file; a mismatch aborts the build
+#   license  SPDX licence identifier
+#   top      top-level directory inside the archive (informational)
+#
+# After editing this file, update the dependency table in README.md.
+# =============================================================================
+
+# ---- Engine ----------------------------------------------------------------
+# Firefox source tarball, published by Mozilla for each release.  Large
+# (~780 MB); downloads resume automatically.
+[[dep]]
+name    = "firefox"
+version = "158.0b5"
+kind    = "tar"
+file    = "firefox-158.0b5.source.tar.xz"
+url     = "https://archive.mozilla.org/pub/firefox/releases/158.0b5/source/firefox-158.0b5.source.tar.xz"
+mirror  = "https://ftp.mozilla.org/pub/firefox/releases/158.0b5/source/firefox-158.0b5.source.tar.xz"
+sha256  = "81053132c908ff13c8ecda25492fdbd134843674e6dca05c07cf729044cd5499"
+license = "MPL-2.0"
+
+# ---- Base stack ------------------------------------------------------------
+# 18 libraries, listed in build order.  Builder: scripts/build-base.sh
+
+[[dep]]
+name    = "zlib"
+version = "1.3.2.1-motley"
+kind    = "tar"
+file    = "zlib-1.3.2.1-motley-e3dc0a85.tar.gz"
+url     = "https://chromium.googlesource.com/chromium/src/+archive/e3dc0a85b7032e98380dec011bc8f2c2ee0d8fca/third_party/zlib.tar.gz"
+mirror  = "https://github.com/madler/zlib/archive/e3dc0a85b7032e98380dec011bc8f2c2ee0d8fca.tar.gz"
+sha256  = "33356dac6140d584347fe46bcf7083bd949dec49ac4b52417ae334ec70e3dbc3"
+license = "Zlib"
+top     = "zlib-e3dc0a85b7032e98380dec011bc8f2c2ee0d8fca"
+
+[[dep]]
+name    = "libffi"
+version = "3.7.1"
+kind    = "tar"
+file    = "libffi-3.7.1.tar.gz"
+url     = "https://github.com/libffi/libffi/releases/download/v3.7.1/libffi-3.7.1.tar.gz"
+mirror  = "https://sourceware.org/pub/libffi/libffi-3.7.1.tar.gz"
+sha256  = "df80a3ff1d3421ac2ae0e368575f82f30383f932481ecf2dd1d5f7f88c92f547"
+license = "MIT"
+top     = "libffi-3.7.1"
+
+[[dep]]
+name    = "expat"
+version = "2.8.2"
+kind    = "tar"
+file    = "expat-2.8.2.tar.gz"
+url     = "https://github.com/libexpat/libexpat/releases/download/R_2_8_2/expat-2.8.2.tar.gz"
+mirror  = "https://github.com/libexpat/libexpat/releases/download/R_2_8_2/expat-2.8.2.tar.xz"
+sha256  = "ca9d7c05560653cb977bfaa1ac54f717919cc0c68f6798b42fe55347c0b0ad52"
+license = "MIT"
+top     = "libexpat-R_2_8_2"
+
+[[dep]]
+name    = "glib"
+version = "2.89.2"
+kind    = "tar"
+file    = "glib-2.89.2.tar.xz"
+url     = "https://download.gnome.org/sources/glib/2.89/glib-2.89.2.tar.xz"
+mirror  = "https://ftp.gnome.org/pub/GNOME/sources/glib/2.89/glib-2.89.2.tar.xz"
+sha256  = "894fd527e305041f7723071297d79a78af4719dbd0d8fb77f6b1a85c9f5475b9"
+license = "LGPL-2.1-or-later"
+top     = "glib-2.89.2"
+
+[[dep]]
+name    = "pixman"
+version = "0.46.5"
+kind    = "tar"
+file    = "pixman-0.46.5.tar.gz"
+url     = "https://cairographics.org/releases/pixman-0.46.5.tar.gz"
+mirror  = "https://gitlab.freedesktop.org/pixman/pixman/-/archive/b88b92e512a33a222e08352e87ff90a57d33c7b5/pixman-b88b92e512a33a222e08352e87ff90a57d33c7b5.tar.gz"
+sha256  = "f93b3cd41cefcecbb8a908d16ed085b93db95ae47938694dc88be967bc2e44fc"
+license = "MIT"
+top     = "pixman-b88b92e512a33a222e08352e87ff90a57d33c7b5"
+
+[[dep]]
+name    = "libpng"
+version = "1.8.0.git-cd08bc1a"
+kind    = "tar"
+file    = "libpng-1.8.0.git-cd08bc1a.tar.gz"
+url     = "https://github.com/pnggroup/libpng/archive/cd08bc1a156bbea2a981977936c7405d985a06f6.tar.gz"
+mirror  = "https://download.sourceforge.net/libpng/libpng-1.8.0.tar.xz"
+sha256  = "00f64afd2f5da6a17ca3760252f795d9dd10be36e3ef96f17dd5549202b27557"
+license = "Libpng-2.0"
+top     = "libpng-cd08bc1a156bbea2a981977936c7405d985a06f6"
+
+[[dep]]
+name    = "freetype"
+version = "2.14.3"
+kind    = "tar"
+file    = "freetype-2.14.3.tar.xz"
+url     = "https://download.savannah.gnu.org/releases/freetype/freetype-2.14.3.tar.xz"
+mirror  = "https://sourceforge.net/projects/freetype/files/freetype2/2.14.3/freetype-2.14.3.tar.xz/download"
+sha256  = "36bc4f1cc413335368ee656c42afca65c5a3987e8768cc28cf11ba775e785a5f"
+license = "FTL OR GPL-2.0-or-later"
+top     = "freetype-2.14.3"
+
+[[dep]]
+name    = "fontconfig"
+version = "2.18.2"
+kind    = "tar"
+file    = "fontconfig-2.18.2.tar.gz"
+url     = "https://www.freedesktop.org/software/fontconfig/release/fontconfig-2.18.2.tar.gz"
+mirror  = "https://gitlab.freedesktop.org/fontconfig/fontconfig/-/releases/2.18.2/downloads/fontconfig-2.18.2.tar.gz"
+sha256  = "a84d41b57cfb015783d7973b398c26d8763a64b803f97f31fa126fd2aa5eaaca"
+license = "MIT"
+top     = "fontconfig-2.18.2"
+
+[[dep]]
+name    = "cairo"
+version = "1.18.4"
+kind    = "tar"
+file    = "cairo-1.18.4.tar.xz"
+url     = "https://cairographics.org/releases/cairo-1.18.4.tar.xz"
+mirror  = "https://download.gnome.org/sources/cairo/1.18/cairo-1.18.4.tar.xz"
+sha256  = "445ed8208a6e4823de1226a74ca319d3600e83f6369f99b14265006599c32ccb"
+license = "LGPL-2.1-or-later OR MPL-1.1"
+top     = "cairo-1.18.4"
+
+[[dep]]
+name    = "fribidi"
+version = "1.0.16"
+kind    = "tar"
+file    = "fribidi-1.0.16.tar.xz"
+url     = "https://github.com/fribidi/fribidi/releases/download/v1.0.16/fribidi-1.0.16.tar.xz"
+mirror  = "https://download.gnome.org/sources/fribidi/1.0/fribidi-1.0.16.tar.xz"
+sha256  = "1b1cde5b235d40479e91be2f0e88a309e3214c8ab470ec8a2744d82a5a9ea05c"
+license = "LGPL-2.1-or-later OR GPL-2.0-or-later"
+top     = "fribidi-1.0.16"
+
+[[dep]]
+name    = "harfbuzz"
+version = "14.2.1"
+kind    = "tar"
+file    = "harfbuzz-14.2.1.tar.xz"
+url     = "https://github.com/harfbuzz/harfbuzz/releases/download/14.2.1/harfbuzz-14.2.1.tar.xz"
+mirror  = "https://download.gnome.org/sources/harfbuzz/14.2/harfbuzz-14.2.1.tar.xz"
+sha256  = "a54a5d8e9380a41fbb762ce367bcbf7704792dfca0d93f1bbca86c5a57902e0e"
+license = "MIT"
+top     = "harfbuzz-14.2.1"
+
+[[dep]]
+name    = "pango"
+version = "1.58.0"
+kind    = "tar"
+file    = "pango-1.58.0.tar.xz"
+url     = "https://download.gnome.org/sources/pango/1.58/pango-1.58.0.tar.xz"
+mirror  = "https://ftp.gnome.org/pub/GNOME/sources/pango/1.58/pango-1.58.0.tar.xz"
+sha256  = "bc5bad6213ad4886a47d1e80292fd850b64159b50db67917a43d9ea80ee2298a"
+license = "LGPL-2.1-or-later"
+top     = "pango-1.58.0"
+
+[[dep]]
+name    = "libjpeg-turbo"
+version = "3.2.1"
+kind    = "tar"
+file    = "libjpeg-turbo-3.2.1.tar.gz"
+url     = "https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.2.1/libjpeg-turbo-3.2.1.tar.gz"
+mirror  = "https://sourceforge.net/projects/libjpeg-turbo/files/3.2.1/libjpeg-turbo-3.2.1.tar.gz/download"
+sha256  = "c27ad72a68da151177929aa969ae773a2da5ac2af9ce946079314fdac8cece7f"
+license = "BSD-3-Clause AND IJG"
+top     = "libjpeg-turbo-3.2.1"
+
+[[dep]]
+name    = "libtiff"
+version = "4.7.2"
+kind    = "tar"
+file    = "libtiff-4.7.2.tar.gz"
+url     = "https://download.osgeo.org/libtiff/tiff-4.7.2.tar.gz"
+mirror  = "https://gitlab.com/libtiff/libtiff/-/archive/v4.7.2/tiff-v4.7.2.tar.gz"
+sha256  = "672bd7d10aee4606171afb864f3570b83340f6a33e2c186dc0512f7145ffdf6a"
+license = "Libtiff"
+top     = "tiff-4.7.2"
+
+[[dep]]
+name    = "gdk-pixbuf"
+version = "2.44.7"
+kind    = "tar"
+file    = "gdk-pixbuf-2.44.7.tar.xz"
+url     = "https://download.gnome.org/sources/gdk-pixbuf/2.44/gdk-pixbuf-2.44.7.tar.xz"
+mirror  = "https://ftp.gnome.org/pub/GNOME/sources/gdk-pixbuf/2.44/gdk-pixbuf-2.44.7.tar.xz"
+sha256  = "172f80e3626ec31520a970400f1a3694e04718f6c2cd2885f75250fb5a6995a4"
+license = "LGPL-2.1-or-later"
+top     = "gdk-pixbuf-2.44.7"
+
+[[dep]]
+name    = "graphene"
+version = "1.11.1"
+kind    = "tar"
+file    = "graphene-1.11.1-98173e59.tar.gz"
+url     = "https://github.com/ebassi/graphene/archive/98173e59a3d80d3dd5ad6e4eaab919b4649ac7e5.tar.gz"
+mirror  = "https://download.gnome.org/sources/graphene/1.11/graphene-1.11.1.tar.xz"
+sha256  = "b49c0ca91b94dcc95cf345618ac3ce73e9544f290f1237b1ce7887214c353c20"
+license = "MIT"
+top     = "graphene-98173e59a3d80d3dd5ad6e4eaab919b4649ac7e5"
+
+[[dep]]
+name    = "libepoxy"
+version = "1.5.11"
+kind    = "tar"
+file    = "libepoxy-1.5.11-d1f952c4.tar.gz"
+url     = "https://github.com/anholt/libepoxy/archive/d1f952c4565c389d82fd1657153e84e050f35b27.tar.gz"
+mirror  = "https://download.gnome.org/sources/libepoxy/1.5/libepoxy-1.5.11.tar.xz"
+sha256  = "a6f08482749647394c36963c030ba97710ef49355677a1564e7d6c1211d628d5"
+license = "MIT"
+top     = "libepoxy-d1f952c4565c389d82fd1657153e84e050f35b27"
+
+[[dep]]
+name    = "openssl"
+version = "3.4.3"
+kind    = "tar"
+file    = "openssl-3.4.3.tar.gz"
+url     = "https://github.com/openssl/openssl/releases/download/openssl-3.4.3/openssl-3.4.3.tar.gz"
+mirror  = "https://www.openssl.org/source/openssl-3.4.3.tar.gz"
+sha256  = "fa727ed1399a64e754030a033435003991aee36bda9a5b080995cb2ac5cf7f37"
+license = "Apache-2.0"
+top     = "openssl-3.4.3"
+
+# ---- Media decoding --------------------------------------------------------
+# FFmpeg is built as a decode-only subset: libavcodec / libavutil /
+# libswresample.
+[[dep]]
+name    = "ffmpeg"
+version = "8.0.1"
+kind    = "tar"
+file    = "ffmpeg-8.0.1.tar.xz"
+url     = "https://ffmpeg.org/releases/ffmpeg-8.0.1.tar.xz"
+mirror  = "https://ffmpeg.org/releases/ffmpeg-8.0.1.tar.gz"
+sha256  = "05ee0b03119b45c0bdb4df654b96802e909e0a752f72e4fe3794f487229e5a41"
+license = "LGPL-2.1-or-later"
+top     = "ffmpeg-8.0.1"
+
+# ---- GTK3 and ATK ----------------------------------------------------------
+# The GTK3 tarball ships the OHOS GDK backend (gdk/ohos/).
+[[dep]]
+name    = "gtk3"
+version = "3.24.38"
+kind    = "tar"
+file    = "gtk+-3.24.38.tar.xz"
+url     = "https://download.gnome.org/sources/gtk+/3.24/gtk+-3.24.38.tar.xz"
+mirror  = "https://ftp.gnome.org/pub/GNOME/sources/gtk+/3.24/gtk+-3.24.38.tar.xz"
+sha256  = "ce11decf018b25bdd8505544a4f87242854ec88be054d9ade5f3a20444dd8ee7"
+license = "LGPL-2.1-or-later"
+top     = "gtk+-3.24.38"
+
+[[dep]]
+name    = "atk"
+version = "2.38.0"
+kind    = "tar"
+file    = "atk-2.38.0.tar.xz"
+url     = "https://download.gnome.org/sources/atk/2.38/atk-2.38.0.tar.xz"
+mirror  = "https://ftp.gnome.org/pub/GNOME/sources/atk/2.38/atk-2.38.0.tar.xz"
+sha256  = "ac4de2a4ef4bd5665052952fe169657e65e895c5057dffb3c2a810f6191a0c36"
+license = "LGPL-2.1-or-later"
+top     = "atk-2.38.0"
+
+# ---- meson subprojects of glib and gtk3 ------------------------------------
+# These are build-time dependencies declared by the upstream wrap files.
+# glib needs pcre2; glib and gtk3 need proxy-libintl for i18n.  Neither is
+# part of a release tarball, so they are fetched separately and placed in
+# deps/src/<name>/ where the build scripts copy them into the corresponding
+# subprojects/ directory.  (glib's other subproject, gvdb, is already bundled
+# inside the glib tarball.)
+
+[[dep]]
+name    = "pcre2"
+version = "10.46"
+kind    = "tar"
+file    = "pcre2-10.46.tar.bz2"
+url     = "https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.46/pcre2-10.46.tar.bz2"
+mirror  = "https://github.com/mesonbuild/wrapdb/releases/download/pcre2_10.46-1/pcre2-10.46.tar.bz2"
+sha256  = "15fbc5aba6beee0b17aecb04602ae39432393aba1ebd8e39b7cabf7db883299f"
+license = "BSD-3-Clause"
+top     = "pcre2-10.46"
+
+# meson build files for pcre2 (the upstream tarball has no meson.build)
+[[dep]]
+name    = "pcre2-meson-patch"
+version = "10.46-1"
+kind    = "zip"
+file    = "pcre2_10.46-1_patch.zip"
+url     = "https://wrapdb.mesonbuild.com/v2/pcre2_10.46-1/get_patch"
+mirror  = ""
+sha256  = "761d16c89b9c13812842916b7ee970650ee7c1810f83bc567351faf7365b66be"
+license = "BSD-3-Clause"
+top     = "pcre2-10.46"
+
+[[dep]]
+name    = "proxy-libintl"
+version = "0.5"
+kind    = "tar"
+file    = "proxy-libintl-0.5.tar.gz"
+url     = "https://github.com/frida/proxy-libintl/archive/refs/tags/0.5.tar.gz"
+mirror  = "https://github.com/mesonbuild/wrapdb/releases/download/proxy-libintl_0.5-1/proxy-libintl-0.5.tar.gz"
+sha256  = "f7a1cbd7579baaf575c66f9d99fb6295e9b0684a28b095967cfda17857595303"
+license = "WTFPL"
+top     = "proxy-libintl-0.5"

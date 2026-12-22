@@ -1,0 +1,2078 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Firefox for OpenHarmony <dev@firefox-ohos.invalid>
+Date: Thu, 1 Jan 2026 00:00:00 +0000
+Subject: [PATCH] widget/gtk: OpenHarmony GDK backend, window and input plumbing
+
+---
+ 20 file(s) changed, 1669 insertion(s)(+), 16 deletion(s)(-)
+
+--- a/widget/gtk/moz.build
++++ b/widget/gtk/moz.build
+@@ -58,6 +58,7 @@
+     "va_drmcommon.h",
+     "WaylandSurfaceLock.h",
+     "WindowSurface.h",
++    "WindowSurfaceOHOS.h",
+     "WindowSurfaceProvider.h",
+ ]
+ 
+@@ -109,6 +110,18 @@
+     "WindowSurfaceProvider.cpp",
+ ]
+ 
++# OpenHarmony runtime navigation glue: drives the running Firefox via
++# nsIDocShell/nsIWebNavigation and reports load progress. Exposed to
++# libffxbridge.so through dlsym'd extern "C" entry points (FirefoxOHOS*).
++# WindowSurfaceOHOS: OHOS 渲染面——WebRender 帧画进 GdkWindow cairo backing
++# store，end_paint 时由 OHOS GDK 后端 blit 到 OHNativeWindow；无 __OHOS__ 时
++# 编译为空（真身全在 #ifdef 内），MOZ_WAYLAND/MOZ_X11 均关的 linux-ohos 下
++# CreateWindowSurface 不再落入 MOZ_RELEASE_ASSERT(false)
++UNIFIED_SOURCES += [
++    "FFXBridgeGlue.cpp",
++    "WindowSurfaceOHOS.cpp",
++]
++
+ SOURCES += [
+     "MediaKeysEventSourceFactory.cpp",
+     "nsNativeThemeGTK.cpp",  # conflicts with X11 headers
+@@ -140,6 +153,13 @@
+         "WUniquePtr.h",
+     ]
+ 
++# but nsClipboard still needs the GTK retrieval context (the OHOS GDK backend
++# emulates the ICCCM selection protocol in-process).
++if not CONFIG["MOZ_WAYLAND"] and not CONFIG["MOZ_X11"]:
++    UNIFIED_SOURCES += [
++        "RetrievalContextGtk.cpp",
++    ]
++
+ if CONFIG["MOZ_X11"]:
+     UNIFIED_SOURCES += [
+         "nsShmImage.cpp",
+--- /dev/null
++++ b/widget/gtk/FFXBridgeGlue.cpp
+@@ -0,0 +1,601 @@
++/* -*- Mode: C++; tab-width: 2; indent-tabs-mode: nil; c-basic-offset: 2 -*-
++ * OpenHarmony runtime-navigation glue.
++ *
++ * Compiled into libxul.so. libffxbridge.so (the OHOS app's native bridge)
++ * dlsyms the two extern "C" entry points below to:
++ *   - navigate the already-running Firefox to a URL (FirefoxOHOSLoadURI), and
++ *   - read back live navigation state (FirefoxOHOSGetNavState).
++ *
++ * All Gecko docshell/webprogress APIs are main-thread only; FirefoxOHOSLoadURI
++ * therefore dispatches the real work to the main thread.
++ */
++
++#include "nsIWindowMediator.h"
++#include "nsWindow.h"
++#include "nsPIDOMWindow.h"
++// the Inlines header; without it no TU emits the definition and the libxul
++// link fails with "undefined hidden symbol".
++#include "nsPIDOMWindowInlines.h"
++#include "nsIDocShell.h"
++#include "nsIAppWindow.h"
++#include "nsPresContext.h"
++#include "nsCommandManager.h"
++#include "nsISimpleEnumerator.h"
++#include "nsGlobalWindowOuter.h"
++#include "nsIDocShellTreeItem.h"
++#include "nsIDocShellTreeOwner.h"
++#include "nsIWebNavigation.h"
++#include "nsIWebProgress.h"
++#include "nsIWebProgressListener.h"
++#include "nsIInterfaceRequestor.h"
++#include "nsIURI.h"
++#include "nsNetUtil.h"
++#include "nsDocShellLoadState.h"
++#include "nsContentUtils.h"
++#include "nsThreadUtils.h"
++#include "nsString.h"
++#include "nsCOMPtr.h"
++#include "mozilla/RefPtr.h"
++#include "mozilla/Atomics.h"
++#include "mozilla/Attributes.h"
++#include "mozilla/dom/BrowsingContext.h"
++#include "mozilla/dom/Document.h"
++
++#define FFX_GLUE_API __attribute__((visibility("default")))
++
++namespace {
++
++// Live navigation state, written on the main thread, read from any thread via
++// the dlsym'd getter.
++static mozilla::Atomic<bool> g_loading(false);
++static mozilla::Atomic<bool> g_canBack(false);
++static mozilla::Atomic<bool> g_canForward(false);
++static char g_url[2048] = {0};
++static char g_title[1024] = {0};
++
++// 从 content docshell 读取页面标题, 写入 g_title (main-thread only)。
++// 状态栏 getTitle 依赖此状态; 缺失时 App 状态栏永远显示 "Firefox"。
++// nsIDocShell 无 GetTitle —— 经 content Document 取。
++void UpdateTitle(nsIDocShell* aContent) {
++  if (!aContent) return;
++  nsCOMPtr<nsPIDOMWindowOuter> win = aContent->GetWindow();
++  if (!win) return;
++  mozilla::dom::Document* doc = win->GetExtantDoc();
++  if (!doc) return;
++  nsAutoString title;
++  doc->GetTitle(title);
++  if (!title.IsEmpty()) {
++    NS_ConvertUTF16toUTF8 utf8(title);
++    strncpy(g_title, utf8.get(), sizeof(g_title) - 1);
++    g_title[sizeof(g_title) - 1] = '\0';
++  }
++}
++
++nsresult GetActiveContentDocShell(nsIDocShell** aOut);
++void UpdateNavState();
++void EnsureListenerAttached();
++
++class FFXWebProgressListener final : public nsIWebProgressListener {
++ public:
++  FFXWebProgressListener() = default;
++  NS_DECL_ISUPPORTS
++  NS_DECL_NSIWEBPROGRESSLISTENER
++ private:
++  ~FFXWebProgressListener() = default;
++};
++
++NS_IMPL_ISUPPORTS(FFXWebProgressListener, nsIWebProgressListener)
++
++NS_IMETHODIMP FFXWebProgressListener::OnStateChange(nsIWebProgress* aWebProgress,
++                                                    nsIRequest* aRequest,
++                                                    uint32_t aStateFlags,
++                                                    nsresult aStatus) {
++  if (aStateFlags & nsIWebProgressListener::STATE_IS_NETWORK) {
++    if (aStateFlags & nsIWebProgressListener::STATE_START) {
++      g_loading = true;
++    } else if (aStateFlags & nsIWebProgressListener::STATE_STOP) {
++      g_loading = false;
++      UpdateNavState();
++    }
++  }
++  return NS_OK;
++}
++
++NS_IMETHODIMP FFXWebProgressListener::OnProgressChange(nsIWebProgress*,
++                                                      nsIRequest*, int32_t,
++                                                      int32_t, int32_t,
++                                                      int32_t) {
++  return NS_OK;
++}
++
++NS_IMETHODIMP FFXWebProgressListener::OnLocationChange(nsIWebProgress*,
++                                                       nsIRequest*,
++                                                       nsIURI* aLocation,
++                                                       uint32_t aFlags) {
++  if (aLocation) {
++    nsCString spec;
++    aLocation->GetSpec(spec);
++    strncpy(g_url, spec.get(), sizeof(g_url) - 1);
++    g_url[sizeof(g_url) - 1] = '\0';
++  }
++  return NS_OK;
++}
++
++NS_IMETHODIMP FFXWebProgressListener::OnStatusChange(nsIWebProgress*,
++                                                    nsIRequest*, nsresult,
++                                                    const char16_t*) {
++  return NS_OK;
++}
++
++NS_IMETHODIMP FFXWebProgressListener::OnSecurityChange(nsIWebProgress*,
++                                                      nsIRequest*, uint32_t) {
++  return NS_OK;
++}
++
++NS_IMETHODIMP FFXWebProgressListener::OnContentBlockingEvent(nsIWebProgress*,
++                                                            nsIRequest*,
++                                                            uint32_t) {
++  return NS_OK;
++}
++
++static RefPtr<FFXWebProgressListener> g_listener;
++
++// Resolve the nsIDocShell of the currently selected browser tab.
++nsresult GetActiveContentDocShell(nsIDocShell** aOut) {
++  nsCOMPtr<nsIWindowMediator> wm =
++      do_GetService(NS_WINDOWMEDIATOR_CONTRACTID);
++  if (!wm) {
++    fprintf(stderr, "[FFX-DIAG] docshell: WindowMediator 服务缺失\n");
++    return NS_ERROR_FAILURE;
++  }
++  nsCOMPtr<mozIDOMWindowProxy> win;
++  if (NS_FAILED(wm->GetMostRecentWindow(u"navigator:browser",
++                                        getter_AddRefs(win))) ||
++      !win) {
++    fprintf(stderr,
++            "[FFX-DIAG] docshell: GetMostRecentWindow(navigator:browser) "
++            "无窗口 (chrome 窗口未注册/类型不符)\n");
++    return NS_ERROR_FAILURE;
++  }
++  nsPIDOMWindowOuter* outer = nsPIDOMWindowOuter::From(win);
++  nsIDocShell* chromeDocShell = outer ? outer->GetDocShell() : nullptr;
++  if (!chromeDocShell) {
++    fprintf(stderr, "[FFX-DIAG] docshell: chrome 窗口 docShell 为空\n");
++    return NS_ERROR_FAILURE;
++  }
++  nsCOMPtr<nsIDocShellTreeOwner> treeOwner;
++  chromeDocShell->GetTreeOwner(getter_AddRefs(treeOwner));
++  nsCOMPtr<nsIDocShellTreeItem> contentItem;
++  if (!treeOwner) {
++    fprintf(stderr, "[FFX-DIAG] docshell: chrome docShell 无 treeOwner\n");
++    return NS_ERROR_FAILURE;
++  }
++  treeOwner->GetPrimaryContentShell(getter_AddRefs(contentItem));
++  if (!contentItem) {
++    fprintf(stderr,
++            "[FFX-DIAG] docshell: 无 primary content shell (tab 的 "
++            "frameLoader/docShell 未创建)\n");
++    return NS_ERROR_FAILURE;
++  }
++  nsCOMPtr<nsIDocShell> content = do_QueryInterface(contentItem);
++  if (!content) return NS_ERROR_FAILURE;
++  content.forget(aOut);
++  return NS_OK;
++}
++
++void UpdateNavState() {
++  nsCOMPtr<nsIDocShell> content;
++  if (NS_FAILED(GetActiveContentDocShell(getter_AddRefs(content)))) return;
++  UpdateTitle(content);
++  nsCOMPtr<nsIWebNavigation> nav = do_QueryInterface(content);
++  if (!nav) return;
++  bool b = false, f = false;
++  nav->GetCanGoBack(&b);
++  g_canBack = b;
++  nav->GetCanGoForward(&f);
++  g_canForward = f;
++  nsCOMPtr<nsIURI> uri;
++  if (NS_SUCCEEDED(nav->GetCurrentURI(getter_AddRefs(uri))) && uri) {
++    nsCString spec;
++    uri->GetSpec(spec);
++    strncpy(g_url, spec.get(), sizeof(g_url) - 1);
++    g_url[sizeof(g_url) - 1] = '\0';
++  }
++}
++
++// Attach a single web-progress listener to the chrome window's docshell
++// (which aggregates loads across tabs). Main-thread only.
++void EnsureListenerAttached() {
++  if (g_listener) return;
++  nsCOMPtr<nsIWindowMediator> wm =
++      do_GetService(NS_WINDOWMEDIATOR_CONTRACTID);
++  if (!wm) return;
++  nsCOMPtr<mozIDOMWindowProxy> win;
++  if (NS_FAILED(wm->GetMostRecentWindow(u"navigator:browser",
++                                        getter_AddRefs(win))) ||
++      !win) {
++    return;
++  }
++  nsPIDOMWindowOuter* outer = nsPIDOMWindowOuter::From(win);
++  nsIDocShell* chromeDocShell = outer ? outer->GetDocShell() : nullptr;
++  if (!chromeDocShell) return;
++  nsCOMPtr<nsIInterfaceRequestor> req = do_QueryInterface(chromeDocShell);
++  if (!req) return;
++  nsCOMPtr<nsIWebProgress> progress;
++  req->GetInterface(NS_GET_IID(nsIWebProgress), getter_AddRefs(progress));
++  if (!progress) return;
++  g_listener = new FFXWebProgressListener();
++  progress->AddProgressListener(g_listener, nsIWebProgress::NOTIFY_ALL);
++}
++
++}  // namespace
++
++extern "C" FFX_GLUE_API void FirefoxOHOSCloseWidget(void* aWidget) {
++  if (!aWidget) {
++    return;
++  }
++  GtkWidget* widget = GTK_WIDGET(aWidget);
++  nsWindow* win = nsWindow::FromGtkWidget(widget);
++  if (!win) {
++    fprintf(stderr, "[FFX-GLUE] close-widget: no nsWindow for %p\n", aWidget);
++    return;
++  }
++  nsIWidgetListener* listener = win->GetWidgetListener();
++  bool ok = listener ? listener->RequestWindowClose(win) : false;
++  fprintf(stderr, "[FFX-GLUE] close-widget: nsWindow=%p listener=%p ok=%d\n",
++          (void*)win, (void*)listener, ok ? 1 : 0);
++}
++
++typedef void (*ffx_title_cb_fn)(void* widget, const char* title);
++static ffx_title_cb_fn g_ffx_title_cb = nullptr;
++
++extern "C" FFX_GLUE_API void FirefoxOHOSSetTitleCallback(ffx_title_cb_fn cb) {
++  g_ffx_title_cb = cb;
++}
++
++extern "C" void FirefoxOHOSWindowTitleChanged(void* aWidget,
++                                              const char* aTitle) {
++  if (g_ffx_title_cb != nullptr && aWidget != nullptr && aTitle != nullptr) {
++    g_ffx_title_cb(aWidget, aTitle);
++  }
++}
++
++typedef void (*ffx_fullscreen_cb_fn)(void* widget, int fullscreen);
++static ffx_fullscreen_cb_fn g_ffx_fullscreen_cb = nullptr;
++
++extern "C" FFX_GLUE_API void FirefoxOHOSSetFullscreenCallback(
++    ffx_fullscreen_cb_fn cb) {
++  g_ffx_fullscreen_cb = cb;
++}
++
++extern "C" void FirefoxOHOSWindowFullscreenChanged(void* aWidget,
++                                                   int aFullscreen) {
++  if (g_ffx_fullscreen_cb != nullptr && aWidget != nullptr) {
++    g_ffx_fullscreen_cb(aWidget, aFullscreen ? 1 : 0);
++  }
++}
++
++extern "C" FFX_GLUE_API void FirefoxOHOSToggleFullscreenForWidget(
++    void* aWidget) {
++  nsWindow* win = nsWindow::FromGtkWidget((GtkWidget*)aWidget);
++  if (!win) {
++    fprintf(stderr, "[FFX-GLUE] fullscreen-toggle: no nsWindow for %p\n",
++            aWidget);
++    return;
++  }
++  nsIWidgetListener* listener = win->GetWidgetListener();
++  nsIAppWindow* appWin = listener ? listener->GetAppWindow() : nullptr;
++  nsCOMPtr<nsIDocShell> chromeShell;
++  if (appWin) {
++    appWin->GetDocShell(getter_AddRefs(chromeShell));
++  }
++  if (!chromeShell) {
++    fprintf(stderr, "[FFX-GLUE] fullscreen-toggle: no chrome docShell\n");
++    return;
++  }
++  /* Match the chrome window by its docShell: nsIAppWindow does not expose
++   * the DOM window, and PresShell/AppWindow headers are not exported to
++   * widget code. Enumerating navigator:browser windows is public API. */
++  nsCOMPtr<nsIWindowMediator> wm =
++      do_GetService(NS_WINDOWMEDIATOR_CONTRACTID);
++  nsCOMPtr<nsISimpleEnumerator> enumerator;
++  if (!wm || NS_FAILED(wm->GetEnumerator(u"navigator:browser",
++                                         getter_AddRefs(enumerator)))) {
++    return;
++  }
++  bool more = false;
++  while (NS_SUCCEEDED(enumerator->HasMoreElements(&more)) && more) {
++    nsCOMPtr<nsISupports> item;
++    if (NS_FAILED(enumerator->GetNext(getter_AddRefs(item))) || !item) {
++      break;
++    }
++    nsCOMPtr<mozIDOMWindowProxy> domWin = do_QueryInterface(item);
++    nsPIDOMWindowOuter* outer =
++        domWin ? nsPIDOMWindowOuter::From(domWin) : nullptr;
++    nsIDocShell* ds = outer ? outer->GetDocShell() : nullptr;
++    if (ds != chromeShell) {
++      continue;
++    }
++    nsGlobalWindowOuter* chromeWin = nsGlobalWindowOuter::Cast(outer);
++    if (!chromeWin) {
++      break;
++    }
++    bool fs = chromeWin->GetFullScreen();
++    nsresult rv = chromeWin->SetFullScreen(!fs);
++    fprintf(stderr,
++            "[FFX-GLUE] fullscreen-toggle: nsWindow=%p fullScreen %d -> %d "
++            "rv=%d\n",
++            (void*)win, fs ? 1 : 0, fs ? 0 : 1, (int)rv);
++    return;
++  }
++  fprintf(stderr,
++          "[FFX-GLUE] fullscreen-toggle: chrome window not found (nsWindow=%p)\n",
++          (void*)win);
++}
++
++extern "C" FFX_GLUE_API void FirefoxOHOSReloadWidget(void* aWidget) {
++  nsWindow* win = nsWindow::FromGtkWidget((GtkWidget*)aWidget);
++  if (!win) {
++    fprintf(stderr, "[FFX-GLUE] reload-widget: no nsWindow for %p\n", aWidget);
++    return;
++  }
++  nsIWidgetListener* listener = win->GetWidgetListener();
++  nsIAppWindow* appWin = listener ? listener->GetAppWindow() : nullptr;
++  nsCOMPtr<nsIDocShellTreeItem> item;
++  if (appWin) {
++    appWin->GetPrimaryContentShell(getter_AddRefs(item));
++  }
++  nsCOMPtr<nsIWebNavigation> nav = do_QueryInterface(item);
++  if (!nav) {
++    fprintf(stderr, "[FFX-GLUE] reload-widget: no content shell (win=%p)\n",
++            (void*)win);
++    return;
++  }
++  nsresult rv = nav->Reload(nsIWebNavigation::LOAD_FLAGS_NONE);
++  fprintf(stderr, "[FFX-GLUE] reload-widget: nsWindow=%p rv=%d\n",
++          (void*)win, (int)rv);
++}
++
++extern "C" FFX_GLUE_API void FirefoxOHOSZoomWidget(void* aWidget, float aDelta) {
++  nsWindow* win = nsWindow::FromGtkWidget((GtkWidget*)aWidget);
++  if (!win) {
++    fprintf(stderr, "[FFX-GLUE] zoom-widget: no nsWindow for %p\n", aWidget);
++    return;
++  }
++  nsIWidgetListener* listener = win->GetWidgetListener();
++  nsIAppWindow* appWin = listener ? listener->GetAppWindow() : nullptr;
++  // SetZoom on it did nothing to the page (and nsDocShell::SetZoom itself is
++  // NS_ERROR_NOT_IMPLEMENTED). Use the selected tab's content docShell and
++  // set fullZoom on its BrowsingContext (same path as browser.fullZoom).
++  nsCOMPtr<nsIDocShellTreeItem> item;
++  if (appWin) {
++    appWin->GetPrimaryContentShell(getter_AddRefs(item));
++  }
++  nsCOMPtr<nsIDocShell> shell = do_QueryInterface(item);
++  nsPresContext* presContext = shell ? shell->GetPresContext() : nullptr;
++  if (!presContext) {
++    fprintf(stderr, "[FFX-GLUE] zoom-widget: no presContext (win=%p)\n",
++            (void*)win);
++    return;
++  }
++  /* delta == -2.0f 是 bridge 约定的 reset 哨兵（Ctrl+0 还原 100%）。 */
++  float oldZoom = presContext->GetFullZoom();
++  float zoom = (aDelta == -2.0f) ? 1.0f : oldZoom + aDelta;
++  zoom = zoom < 0.3f ? 0.3f : (zoom > 5.0f ? 5.0f : zoom);
++  RefPtr<mozilla::dom::BrowsingContext> bc;
++  if (nsCOMPtr<nsPIDOMWindowOuter> contentWin = shell->GetWindow()) {
++    bc = contentWin->GetBrowsingContext();
++  }
++  if (bc) {
++    bc->SetFullZoom(zoom);
++  } else {
++    fprintf(stderr, "[FFX-GLUE] zoom-widget: no BrowsingContext (win=%p)\n",
++            (void*)win);
++    return;
++  }
++  fprintf(stderr, "[FFX-GLUE] zoom-widget: nsWindow=%p %.2f -> %.2f\n",
++          (void*)win, oldZoom, zoom);
++}
++
++extern "C" FFX_GLUE_API void FirefoxOHOSDoCommandWidget(void* aWidget,
++                                                   const char* aCommand) {
++  nsWindow* win = nsWindow::FromGtkWidget((GtkWidget*)aWidget);
++  if (!win) {
++    fprintf(stderr, "[FFX-GLUE] do-command: no nsWindow for %p\n", aWidget);
++    return;
++  }
++  nsIWidgetListener* listener = win->GetWidgetListener();
++  nsIAppWindow* appWin = listener ? listener->GetAppWindow() : nullptr;
++  nsCOMPtr<nsIDocShell> shell;
++  if (appWin) {
++    appWin->GetDocShell(getter_AddRefs(shell));
++  }
++  nsCommandManager* cmdMgr = shell ? shell->GetCommandManager() : nullptr;
++  if (!cmdMgr) {
++    fprintf(stderr, "[FFX-GLUE] do-command: no command manager (win=%p)\n",
++            (void*)win);
++    return;
++  }
++  /* DoCommand(commandName, params, targetWindow)：targetWindow=nullptr 时
++   * 以当前窗口为目标，params=nullptr 表示无参数。 */
++  nsresult rv = cmdMgr->DoCommand(aCommand, nullptr, nullptr);
++  fprintf(stderr, "[FFX-GLUE] do-command: nsWindow=%p cmd=%s rv=%d\n",
++          (void*)win, aCommand ? aCommand : "(null)", (int)rv);
++}
++
++extern "C" FFX_GLUE_API void FirefoxOHOSLoadURI(const char* aURL) {
++  if (!aURL) return;
++  fprintf(stderr, "[FFX-GLUE] FirefoxOHOSLoadURI: %s\n", aURL);
++  nsCString urlStr(aURL);
++  NS_DispatchToMainThread(NS_NewRunnableFunction("FFXNavigate", [urlStr]() {
++    // 先挂监听, 确保首次加载的 STATE_START/STOP 也能被捕获,
++    // 否则 g_loading 永远为初始值 false → 状态栏不显示 "Loading…"。
++    EnsureListenerAttached();
++
++    nsCOMPtr<nsIDocShell> content;
++    nsresult rv = GetActiveContentDocShell(getter_AddRefs(content));
++    if (NS_FAILED(rv) || !content) {
++      fprintf(stderr,
++              "[FFX-GLUE] LoadURI: GetActiveContentDocShell 失败 (rv=0x%x), "
++              "浏览器窗口/内容壳尚未就绪\n",
++              (unsigned)rv);
++      return;
++    }
++    nsCOMPtr<nsIURI> uri;
++    if (NS_FAILED(NS_NewURI(getter_AddRefs(uri), urlStr))) {
++      fprintf(stderr, "[FFX-GLUE] LoadURI: NS_NewURI 失败 for %s\n",
++              urlStr.get());
++      return;
++    }
++    RefPtr<nsDocShellLoadState> loadState = new nsDocShellLoadState(uri);
++    // system principal 允许加载 about:* 和任意 http(s) 页面;
++    // NullPrincipal 会拒绝 about:home 等本地页面加载 → 白屏。
++    loadState->SetTriggeringPrincipal(nsContentUtils::GetSystemPrincipal());
++    loadState->SetLoadFlags(nsIWebNavigation::LOAD_FLAGS_NONE);
++    loadState->SetFirstParty(true);
++    content->LoadURI(loadState, false);
++    g_loading = true;
++    fprintf(stderr, "[FFX-GLUE] LoadURI: 已派发加载 %s\n", urlStr.get());
++  }));
++}
++
++extern "C" FFX_GLUE_API void FirefoxOHOSInitNav() {
++  // Attach the web-progress listener (so GetNavState reflects the real current
++  // URL) and refresh nav state immediately. Must run on the main thread.
++  NS_DispatchToMainThread(NS_NewRunnableFunction("FFXInitNav", []() {
++    EnsureListenerAttached();
++    UpdateNavState();
++  }));
++}
++
++extern "C" FFX_GLUE_API void FirefoxOHOSGetNavState(bool* aLoading,
++                                                   bool* aCanBack,
++                                                   bool* aCanForward,
++                                                   char* aUrl,
++                                                   size_t aUrlCap) {
++  if (aLoading) *aLoading = g_loading;
++  if (aCanBack) *aCanBack = g_canBack;
++  if (aCanForward) *aCanForward = g_canForward;
++  if (aUrl && aUrlCap > 0) {
++    strncpy(aUrl, g_url, aUrlCap - 1);
++    aUrl[aUrlCap - 1] = '\0';
++  }
++  // 轻量诊断: 周期性输出当前导航状态到 stderr (进入 firefox-stderr.log),
++  // 便于定位"空白首页"是加载问题还是渲染问题。
++  {
++    static int counter = 0;
++    if ((++counter % 20) == 0) {
++      fprintf(stderr, "[FFX-GLUE] NavState: loading=%d url=%s\n",
++              (int)(aLoading ? *aLoading : 0), g_url);
++    }
++  }
++}
++
++// ---- 页面标题 (状态栏 getTitle) ----
++extern "C" FFX_GLUE_API void FirefoxOHOSGetTitle(char* aTitle, size_t aCap) {
++  if (aTitle && aCap > 0) {
++    strncpy(aTitle, g_title, aCap - 1);
++    aTitle[aCap - 1] = '\0';
++  }
++}
++
++// ---- 导航控制 (goBack / goForward / reload / stop) ----
++// 全部派发到 Gecko 主线程, 通过 nsIWebNavigation 调用。
++// 不能直接调用: Gecko 的 docshell API 是 main-thread only, 而
++// libffxbridge.so 的 firefox_bridge_go_back 等可能从 ArkTS 轮询线程调用。
++
++extern "C" FFX_GLUE_API void FirefoxOHOSGoBack() {
++  NS_DispatchToMainThread(NS_NewRunnableFunction("FFXGoBack", []() {
++    nsCOMPtr<nsIDocShell> content;
++    if (NS_FAILED(GetActiveContentDocShell(getter_AddRefs(content))) || !content) return;
++    nsCOMPtr<nsIWebNavigation> nav = do_QueryInterface(content);
++    // GoBack(bool aRequireUserInteraction, bool aUserActivation):
++    // 导航由 native bridge 触发 (非用户点击), 两个参数都传 false。
++    if (nav) nav->GoBack(false, false);
++    g_loading = true;
++  }));
++}
++
++extern "C" FFX_GLUE_API void FirefoxOHOSGoForward() {
++  NS_DispatchToMainThread(NS_NewRunnableFunction("FFXGoForward", []() {
++    nsCOMPtr<nsIDocShell> content;
++    if (NS_FAILED(GetActiveContentDocShell(getter_AddRefs(content))) || !content) return;
++    nsCOMPtr<nsIWebNavigation> nav = do_QueryInterface(content);
++    if (nav) nav->GoForward(false, false);
++    g_loading = true;
++  }));
++}
++
++extern "C" FFX_GLUE_API void FirefoxOHOSReload() {
++  NS_DispatchToMainThread(NS_NewRunnableFunction("FFXReload", []() {
++    nsCOMPtr<nsIDocShell> content;
++    if (NS_FAILED(GetActiveContentDocShell(getter_AddRefs(content))) || !content) return;
++    nsCOMPtr<nsIWebNavigation> nav = do_QueryInterface(content);
++    if (nav) nav->Reload(nsIWebNavigation::LOAD_FLAGS_NONE);
++    g_loading = true;
++  }));
++}
++
++extern "C" FFX_GLUE_API void FirefoxOHOSStop() {
++  NS_DispatchToMainThread(NS_NewRunnableFunction("FFXStop", []() {
++    nsCOMPtr<nsIDocShell> content;
++    if (NS_FAILED(GetActiveContentDocShell(getter_AddRefs(content))) || !content) return;
++    nsCOMPtr<nsIWebNavigation> nav = do_QueryInterface(content);
++    if (nav) nav->Stop(nsIWebNavigation::STOP_ALL);
++    g_loading = false;
++  }));
++}
++
++// Gecko nsFilePicker(__OHOS__) ⇄ ArkTS DocumentViewPicker 的 libxul 侧入口。
++// libffxbridge 启动时 dlsym FirefoxOHOSFilePickerSetEmitter 注入发射器
++// (内部走 napi 线程安全函数投递到 JS 线程); ArkTS 选择完成后 dlsym 调
++// FirefoxOHOSFilePickerResolve 回填结果。
++#ifdef __OHOS__
++#include "nsFilePicker.h"
++
++typedef void (*ffx_fp_emit_fn)(const char* aJSON);
++static ffx_fp_emit_fn g_fp_emit = nullptr;
++
++extern "C" FFX_GLUE_API void FirefoxOHOSFilePickerSetEmitter(ffx_fp_emit_fn aFn) {
++  g_fp_emit = aFn;
++}
++
++extern "C" FFX_GLUE_API void FirefoxOHOSFilePickerEmit(const char* aJSON) {
++  if (g_fp_emit && aJSON) g_fp_emit(aJSON);
++}
++
++// 复用 file-picker 的事件通道（ArkTS FilePickerUtil 分发 'newwindow'）。
++extern "C" FFX_GLUE_API void FirefoxOHOSWindowRequestEmit(void) {
++  if (g_fp_emit) g_fp_emit("{\"event\":\"newwindow\"}");
++}
++
++// aPathsNL: open 模式 = '\n' 分隔的可读路径(/proc/self/fd/N, ArkTS 保活);
++//           save 模式 = 用户所选目标 URI (空 = 取消)。
++extern "C" FFX_GLUE_API void FirefoxOHOSFilePickerResolve(int64_t aId, int aOk,
++                                                          const char* aPathsNL) {
++  OHOS_FilePicker_OnResolve(aId, aOk != 0, aPathsNL);
++}
++// 保活锚点: SetEmitter/Resolve 仅被 libffxbridge dlsym, libxul 内部无引用;
++// Emit 仅被 hidden 声明引用时 lld 会按最严可见性降级, 无引用导出符号可能
++// 被整段裁剪(真机 dynsym 实测: Emit=LOCAL HIDDEN, 另两个直接消失)。
++// used → SHF_GNU_RETAIN, gc-sections 不裁; 取地址引用锚定 default 可见性。
++__attribute__((used)) extern "C" void* const ffx_fp_anchor[] = {
++    (void*)&FirefoxOHOSFilePickerSetEmitter,
++    (void*)&FirefoxOHOSFilePickerEmit,
++    (void*)&FirefoxOHOSFilePickerResolve,
++    /* 6: GDK dlsym 用于子窗口标题栏关闭；锚定防 gc-sections 裁剪。 */
++    (void*)&FirefoxOHOSCloseWidget,
++    /* 9: dlsym'd by libffxbridge for per-window titles. */
++    (void*)&FirefoxOHOSSetTitleCallback,
++    /* 11: dlsym'd by libffxbridge for browser fullscreen (F11). */
++    (void*)&FirefoxOHOSSetFullscreenCallback,
++    /* 11: dlsym'd by libgdk-3 for the F11 toggle (nw -> widget). */
++    (void*)&FirefoxOHOSToggleFullscreenForWidget,
++    /* 17: dlsym'd by libgdk-3 for F5 per-window reload. */
++    (void*)&FirefoxOHOSReloadWidget,
++    /* 22: dlsym'd by libgdk-3 for Ctrl+/-/0 zoom. */
++    (void*)&FirefoxOHOSZoomWidget,
++    /* 23: dlsym'd by libgdk-3 for Ctrl+F find bar. */
++    (void*)&FirefoxOHOSDoCommandWidget,
++};
++#endif  // __OHOS__
+--- /dev/null
++++ b/widget/gtk/WindowSurfaceOHOS.cpp
+@@ -0,0 +1,191 @@
++/* -*- Mode: C++; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 2 -*-
++ *
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++#include "WindowSurfaceOHOS.h"
++
++#ifdef __OHOS__
++
++#include <cstdio>
++#include <cstring>
++#include <memory>
++#include "mozilla/gfx/2D.h"
++#include "mozilla/gfx/Tools.h"
++#include "mozilla/gfx/gfxVars.h"
++#include "gfxPlatform.h"
++#include "gfx2DGlue.h"
++#include "nsWindow.h"
++
++#include <gdk/gdk.h>
++#include <gdk/gdkcairo.h>
++#include <cairo.h>
++
++namespace mozilla {
++namespace widget {
++
++using namespace mozilla::gfx;
++
++WindowSurfaceOHOS::WindowSurfaceOHOS(nsWindow* aWidget) : mWidget(aWidget) {}
++WindowSurfaceOHOS::~WindowSurfaceOHOS() {}
++
++already_AddRefed<gfx::DrawTarget> WindowSurfaceOHOS::Lock(
++    const LayoutDeviceIntRegion& aRegion) {
++  // The backing surface must PERSIST across frames: WebRender renders only
++  // the invalid region into it. A previous bug moved mImageSurface away on
++  // every Commit and recreated it sized to the *dirty region*, so all
++  // previous frame content was lost — the screen stayed white with only the
++  // latest dirty rect visible, and that rect got stretched over the whole
++  // window on blit ("controls suddenly enlarge on tap").
++  //
++  // region. A region-sized surface could only GROW, so after a window
++  // SHRINK the blit kept scaling the oversize (stale) surface into the
++  // smaller window — content squashed plus a garbage band. A window resize
++  // always invalidates the whole window (WebRender redraws everything), so
++  // reallocating whenever the toplevel size changes is safe; steady-state
++  // partial invalidations (scroll/caret) leave the toplevel size untouched
++  // and reuse the persistent surface with its previous content.
++  gfx::IntSize size;
++  GdkWindow* gdkWin = mWidget ? mWidget->GetGdkWindow() : nullptr;
++  if (gdkWin) {
++    GdkWindow* topWin = gdk_window_get_toplevel(gdkWin);
++    if (topWin) {
++      size = gfx::IntSize(gdk_window_get_width(topWin),
++                          gdk_window_get_height(topWin));
++    }
++  }
++  if (size.width <= 0 || size.height <= 0) {
++    gfx::IntRect bounds = aRegion.GetBounds().ToUnknownRect();
++    size = gfx::IntSize(bounds.XMost(), bounds.YMost());
++  }
++
++  // Reuse the persistent surface while it matches the window size.
++  if (!mImageSurface || mImageSurface->CairoStatus() ||
++      size != mImageSurface->GetSize()) {
++    mImageSurface =
++        new gfxImageSurface(size, gfx::SurfaceFormat::A8R8G8B8_UINT32);
++    if (mImageSurface->CairoStatus()) {
++      return nullptr;
++    }
++    // Fresh allocation is uninitialized: paint it opaque white so a
++    // transient frame (render size lagging the window by one tick) shows
++    // the browser background instead of random pixels.
++    memset(mImageSurface->Data(), 0xFF,
++           (size_t)mImageSurface->Stride() * size.height);
++  }
++
++  gfxImageFormat format = mImageSurface->Format();
++  // Cairo prefers compositing to BGRX instead of BGRA where possible, but SWGL
++  // requires B8G8R8A8/B8G8R8X8, so report BGRA to the compositor.
++  if (format == gfx::SurfaceFormat::X8R8G8B8_UINT32) {
++    gfx::BackendType backend = gfxVars::ContentBackend();
++    if (!gfx::Factory::DoesBackendSupportDataDrawtarget(backend)) {
++      backend = gfx::BackendType::SKIA;
++    }
++    if (backend != gfx::BackendType::CAIRO) {
++      format = gfx::SurfaceFormat::A8R8G8B8_UINT32;
++    }
++  }
++
++  return gfxPlatform::CreateDrawTargetForData(
++      mImageSurface->Data(), mImageSurface->GetSize(), mImageSurface->Stride(),
++      ImageFormatToSurfaceFormat(format));
++}
++
++void WindowSurfaceOHOS::Commit(const LayoutDeviceIntRegion& aInvalidRegion) {
++  if (!mImageSurface || !mWidget) {
++    return;
++  }
++
++  GdkWindow* gdkWin = mWidget->GetGdkWindow();
++  if (!gdkWin) {
++    return;
++  }
++
++  // Keep mImageSurface alive across frames (do NOT move it away): the next
++  // Lock() only renders the new dirty region into it, so it must retain all
++  // previously painted content. The main-thread blit below reads it on the
++  // GTK main thread, the same thread that runs the next Lock(), so reuse is
++  // race-free; only the blit-timer reads could race, which is why the blit
++  // is marshalled here via g_idle_add on the main thread as well.
++
++  struct OhosBlitData {
++    RefPtr<gfxImageSurface> surf;
++    GdkWindow* win;
++  };
++  OhosBlitData* data = new OhosBlitData();
++  // Retain (not move) the persistent backing surface for the blit.
++  data->surf = mImageSurface;
++  data->win = gdkWin;
++
++  fprintf(stderr,
++          "[OHOS-DIAG] Commit: scheduling main-thread blit of %dx%d surface\n",
++          data->surf->Width(), data->surf->Height());
++
++  g_idle_add(
++      [](gpointer user) -> gboolean {
++        std::unique_ptr<OhosBlitData> d(static_cast<OhosBlitData*>(user));
++        GdkWindow* win = d->win;
++        gfxImageSurface* srcSurf = d->surf.get();
++        if (!win || !srcSurf) {
++          return G_SOURCE_REMOVE;
++        }
++
++        gint dw = gdk_window_get_width(win);
++        gint dh = gdk_window_get_height(win);
++        int scale = gdk_window_get_scale_factor(win);
++        if (scale <= 0) scale = 1;
++
++        // The compositor paints into the nsWindow's GdkWindow, which for this
++        // OHOS port is a 1x1 child (MozContainer). The blit timer only blits
++        // TOPLEVEL windows, so we must paint into (and mark dirty) the toplevel
++        // GdkWindow, whose backing surface the blit composites onto the native
++        // window.
++        GdkWindow* topWin = gdk_window_get_toplevel(win);
++        if (topWin) {
++          win = topWin;
++          dw = gdk_window_get_width(win);
++          dh = gdk_window_get_height(win);
++          scale = gdk_window_get_scale_factor(win);
++          if (scale <= 0) scale = 1;
++        }
++
++        fprintf(stderr,
++                "[OHOS-DIAG] main-thread blit: gdkwin %dx%d scale %d, src %dx%d\n",
++                dw, dh, scale, srcSurf->Width(), srcSurf->Height());
++
++        // gdk_window_begin_paint_rect / gdk_cairo_create are deprecated in GDK 3
++        // but are exactly what the OpenHarmony backend expects.
++#pragma GCC diagnostic push
++#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
++        GdkRectangle paintRect = {0, 0, dw, dh};
++        gdk_window_begin_paint_rect(win, &paintRect);
++
++        cairo_t* cr = gdk_cairo_create(win);
++        if (cr) {
++          // The compositor renders at device resolution but the toplevel
++          // backing surface is logical size. Reset any GDK scale transform and
++          // map the source onto the full logical canvas.
++          cairo_identity_matrix(cr);
++          cairo_scale(cr, (double)dw / (double)srcSurf->Width(),
++                      (double)dh / (double)srcSurf->Height());
++          cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
++          cairo_set_source_surface(cr, srcSurf->CairoSurface(), 0, 0);
++          cairo_paint(cr);
++          cairo_destroy(cr);
++        }
++        gdk_window_end_paint(win);
++#pragma GCC diagnostic pop
++
++        fprintf(stderr,
++                "[OHOS-DIAG] main-thread blit done, end_paint called\n");
++        return G_SOURCE_REMOVE;
++      },
++      data);
++}
++
++}  // namespace widget
++}  // namespace mozilla
++
++#endif  // __OHOS__
+--- /dev/null
++++ b/widget/gtk/WindowSurfaceOHOS.h
+@@ -0,0 +1,48 @@
++/* -*- Mode: C++; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 2 -*-
++ *
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++#ifndef _MOZILLA_WIDGET_GTK_WINDOW_SURFACE_OHOS_H
++#define _MOZILLA_WIDGET_GTK_WINDOW_SURFACE_OHOS_H
++
++#ifdef __OHOS__
++
++#  include "WindowSurface.h"
++#  include "gfxImageSurface.h"
++#  include "mozilla/gfx/2D.h"
++
++namespace mozilla {
++namespace widget {
++
++// WindowSurface for the OpenHarmony GDK backend.
++//
++// The OHOS GDK backend keeps a cairo image surface (impl->surface) as the
++// backing store for every GdkWindow. On end_paint the backend blits that
++// surface to the OHNativeWindow supplied via gdk_ohos_display_set_native_window.
++//
++// Lock() hands WebRender a DrawTarget backed by a CPU image surface; the
++// compositor renders into it. Commit() paints that surface into the GdkWindow
++// (which draws into impl->surface) and calls gdk_window_end_paint() to trigger
++// the blit to the native window.
++class WindowSurfaceOHOS : public WindowSurface {
++ public:
++  explicit WindowSurfaceOHOS(nsWindow* aWidget);
++  ~WindowSurfaceOHOS();
++
++  already_AddRefed<gfx::DrawTarget> Lock(
++      const LayoutDeviceIntRegion& aRegion) override;
++  void Commit(const LayoutDeviceIntRegion& aInvalidRegion) override;
++
++ private:
++  nsWindow* mWidget;
++  RefPtr<gfxImageSurface> mImageSurface;
++};
++
++}  // namespace widget
++}  // namespace mozilla
++
++#endif  // __OHOS__
++
++#endif  // _MOZILLA_WIDGET_GTK_WINDOW_SURFACE_OHOS_H
+--- a/widget/gtk/WindowSurfaceProvider.cpp
++++ b/widget/gtk/WindowSurfaceProvider.cpp
+@@ -18,6 +18,9 @@
+ #  include "WindowSurfaceWaylandMultiBuffer.h"
+ #  include "mozilla/StaticPrefs_widget.h"
+ #endif
++#ifdef __OHOS__
++#  include "WindowSurfaceOHOS.h"
++#endif
+ #ifdef MOZ_X11
+ #  include "WindowSurfaceX11Image.h"
+ #  include "WindowSurfaceX11SHM.h"
+@@ -54,7 +57,7 @@
+ }
+ 
+ WindowSurfaceProvider::~WindowSurfaceProvider() {
+-#ifdef MOZ_WAYLAND
++#if defined(MOZ_WAYLAND) || defined(__OHOS__)
+   MOZ_DIAGNOSTIC_ASSERT(!mWidget,
+                         "nsWindow reference is still live, we're leaking it!");
+ #endif
+@@ -63,7 +66,7 @@
+ #endif
+ }
+ 
+-#ifdef MOZ_WAYLAND
++#if defined(MOZ_WAYLAND) || defined(__OHOS__)
+ bool WindowSurfaceProvider::Initialize(RefPtr<nsWindow> aWidget) {
+   mWindowSurfaceValid = false;
+   mWidget = std::move(aWidget);
+@@ -120,6 +123,14 @@
+     return MakeRefPtr<WindowSurfaceWaylandMB>(mWidget, mCompositorWidget);
+   }
+ #endif
++#ifdef __OHOS__
++  if (mWidget) {
++    // OpenHarmony GDK backend: paint into the GdkWindow's cairo backing store,
++    // which the backend blits to the OHNativeWindow on end_paint.
++    return MakeRefPtr<WindowSurfaceOHOS>(mWidget);
++  }
++  return nullptr;
++#endif
+ #ifdef MOZ_X11
+   if (GdkIsX11Display()) {
+     // We're called too early or we're unmapped.
+--- a/widget/gtk/WindowSurfaceProvider.h
++++ b/widget/gtk/WindowSurfaceProvider.h
+@@ -43,7 +43,7 @@
+    * own the Display, Window, etc, and they must continue to exist
+    * while WindowSurfaceProvider is used.
+    */
+-#ifdef MOZ_WAYLAND
++#if defined(MOZ_WAYLAND) || defined(__OHOS__)
+   bool Initialize(RefPtr<nsWindow> aWidget);
+   bool Initialize(GtkCompositorWidget* aCompositorWidget);
+ #endif
+@@ -80,7 +80,9 @@
+   mozilla::Mutex mMutex MOZ_UNANNOTATED;
+   // WindowSurface needs to be re-created as underlying window was changed.
+   bool mWindowSurfaceValid;
+-#ifdef MOZ_WAYLAND
++  // OHOS: WindowSurfaceOHOS 分支需要 mWidget 拿 GdkWindow（MOZ_WAYLAND 关闭
++  // 的 linux-ohos 下原本不存在该成员）
++#if defined(MOZ_WAYLAND) || defined(__OHOS__)
+   RefPtr<nsWindow> mWidget;
+   // WindowSurfaceProvider is owned by GtkCompositorWidget so we don't need
+   // to reference it.
+--- a/widget/gtk/GtkCompositorWidget.cpp
++++ b/widget/gtk/GtkCompositorWidget.cpp
+@@ -25,6 +25,22 @@
+             ("[%p]: " str, mWidget.get(), ##__VA_ARGS__))
+ #endif /* MOZ_LOGGING */
+ 
++#ifdef __OHOS__
++// libgdk-3 (gdkwindow-ohos.c) so the EGL compositor surface can be created
++// directly on it. Declared at file scope: the OHOS NDK cross-clang 15 rejects
++// function-scope linkage-specification declarations ("expected unqualified-id"),
++// verified with a standalone one-liner. The explicit visibility("default") is
++// required: libxul is built with -fvisibility=hidden, so a bare extern "C"
++// declaration yields a hidden reference that lld refuses to leave for the
++// dynamic linker ("undefined hidden symbol") — GTK headers do the same via
++// G_MODULE_EXPORT.
++extern "C" void* gdk_ohos_get_native_window(void)
++    __attribute__((visibility("default")));
++// display surface; secondary -> bound ArkTS surface; NULL until bound).
++extern "C" void* gdk_ohos_get_native_window_for(void* aGdkWindow)
++    __attribute__((visibility("default")));
++#endif
++
+ namespace mozilla {
+ namespace widget {
+ 
+@@ -49,6 +65,20 @@
+         (void*)mWidget.get(), (void*)mWidget);
+   }
+ #endif
++#ifdef __OHOS__
++  // OpenHarmony GDK backend: there is no Wayland/X11 display, but the widget
++  // still needs its WindowSurfaceProvider initialized so the software WebRender
++  // compositor can acquire a draw target via StartRemoteDrawingInRegion() and
++  // paint into the GdkWindow's cairo backing store (which the GDK OHOS backend
++  // then blits to the OHNativeWindow). Without this, mWidget stays null,
++  // CreateWindowSurface() returns null, the compositor silently drops every
++  // frame, and the screen stays black.
++  mProvider.Initialize(this);
++  fprintf(stderr, "[OHOS-DIAG] GtkCompositorWidget ctor: mWidget=%p\n",
++          (void*)mWidget.get());
++  LOG("GtkCompositorWidget::GtkCompositorWidget() [%p] OHOS mWidget %p\n",
++      (void*)mWidget.get(), (void*)mWidget);
++#endif
+   auto size = LayoutDeviceIntSize(aInitData.InitialClientSize());
+   LOG("  client size %d x %d", size.width, size.height);
+ }
+@@ -110,6 +140,20 @@
+ 
+ EGLNativeWindowType GtkCompositorWidget::GetEGLNativeWindow() {
+   EGLNativeWindowType window = nullptr;
++#ifdef __OHOS__
++  // GDK for THIS window's surface; the main toplevel resolves to the app
++  // surface, a secondary toplevel only after ArkTS binds its own surface
++  // gdk_ohos_get_native_window() remains the early-frame/global fallback.
++  void* gdkWindow =
++      mWidget ? mWidget->GetNativeData(NS_NATIVE_WINDOW) : nullptr;
++  window = (EGLNativeWindowType)gdk_ohos_get_native_window_for(gdkWindow);
++  // toplevel's ArkTS surface. The surface may be bound after this call; in
++  // that case RenderCompositorEGL::Resume() defers EGL surface creation and
++  // BeginFrame() retries once GDK invalidates the window after bind.
++  if (!window && !mWidget) {
++    window = (EGLNativeWindowType)gdk_ohos_get_native_window();
++  }
++#else
+   if (mWidget) {
+     window = (EGLNativeWindowType)mWidget->GetNativeData(NS_NATIVE_EGL_WINDOW);
+   }
+@@ -118,11 +162,18 @@
+     window = (EGLNativeWindowType)mProvider.GetXWindow();
+   }
+ #endif
++#endif  // __OHOS__
+   LOG("GtkCompositorWidget::GetEGLNativeWindow [%p] window %p\n", mWidget.get(),
+       window);
+   return window;
+ }
+ 
++#ifdef __OHOS__
++void* GtkCompositorWidget::GetGdkWindow() {
++  return mWidget ? mWidget->GetNativeData(NS_NATIVE_WINDOW) : nullptr;
++}
++#endif
++
+ void GtkCompositorWidget::SetEGLNativeWindowSize(
+     const LayoutDeviceIntSize& aEGLWindowSize) {
+ #if defined(MOZ_WAYLAND)
+--- a/widget/gtk/GtkCompositorWidget.h
++++ b/widget/gtk/GtkCompositorWidget.h
+@@ -65,6 +65,9 @@
+   CompositorWidgetDelegate* AsDelegate() override { return this; }
+ 
+   EGLNativeWindowType GetEGLNativeWindow();
++#ifdef __OHOS__
++  void* GetGdkWindow();
++#endif
+ 
+   LayoutDeviceIntRegion GetTransparentRegion() override;
+ 
+--- a/widget/gtk/nsWindow.cpp
++++ b/widget/gtk/nsWindow.cpp
+@@ -3,6 +3,14 @@
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ 
+ #include "nsWindow.h"
++
++#ifdef __OHOS__
++// ArkTS to create an OHOS sub-window for a secondary Gecko toplevel.
++// File-scope declaration: the OHOS clang rejects block-scope linkage specs.
++extern "C" void FirefoxOHOSWindowRequestEmit(void);
++extern "C" void FirefoxOHOSWindowTitleChanged(void* aWidget, const char* aTitle);
++extern "C" void FirefoxOHOSWindowFullscreenChanged(void* aWidget, int aFullscreen);
++#endif
+ #ifdef MOZ_X11
+ #  include "nsWindowX11.h"
+ #endif
+@@ -719,7 +727,9 @@
+     int32_t tiltX = int32_t(NS_round(value * 90));
+     if (gdk_event_get_axis(aEvent, GDK_AXIS_YTILT, &value)) {
+       int32_t tiltY = int32_t(NS_round(value * 90));
+-      aGeckoEvent.mTilt.emplace(tiltX, tiltY);
++      // parenthesized placement-new T(...), which fails for aggregates on
++      // clang 15 (P0960). Brace-initialize the aggregate explicitly.
++      aGeckoEvent.mTilt.emplace(WidgetPointerHelper::Tilt{tiltX, tiltY});
+     }
+   }
+   if (gdk_event_get_axis(aEvent, GDK_AXIS_PRESSURE, &value)) {
+@@ -1637,6 +1647,11 @@
+ #endif
+ 
+ auto nsWindow::Bounds::Compute(const nsWindow* aWindow) -> Bounds {
++#ifdef __OHOS__
++  // The OHOS GDK backend is the only display built into this tree
++  // (GDK_BACKEND=ohos); no runtime display check is needed.
++  return ComputeOHOS(aWindow);
++#endif
+ #ifdef MOZ_X11
+   if (GdkIsX11Display()) {
+     return ComputeX11(aWindow);
+@@ -1651,6 +1666,40 @@
+   return {};
+ }
+ 
++#ifdef __OHOS__
++// MOZ_WAYLAND, so nothing updated mClientArea from the actual window
++// geometry after an external resize (WMS drag of a free-window edge):
++// RecomputeBounds saw old == new client area, DispatchResized() never ran,
++// WebRender kept rendering into the pre-resize surface and the blit
++// stretched it — page scaled, clicks landing on wrong elements.
++// The backend keeps the toplevel at (0,0) sized exactly to the XComponent
++// surface (gdk_ohos_display_notify_resize → gdk_window_move_resize) and
++// system decorations are drawn by the WMS outside the surface, so the
++// client area is the raw window geometry with no CSD margin.
++auto nsWindow::Bounds::ComputeOHOS(const nsWindow* aWindow) -> Bounds {
++  auto GetBounds = [&](GdkWindow* aWin) {
++    GdkRectangle b{0};
++    gdk_window_get_position(aWin, &b.x, &b.y);
++    b.width = gdk_window_get_width(aWin);
++    b.height = gdk_window_get_height(aWin);
++    return DesktopIntRect(b.x, b.y, b.width, b.height);
++  };
++
++  Bounds bounds;
++  const auto toplevelBounds = GetBounds(aWindow->GetToplevelGdkWindow());
++  bounds.mClientArea = GetBounds(aWindow->mGdkWindow);
++
++  if (bounds.mClientArea.X() < 0 || bounds.mClientArea.Y() < 0 ||
++      bounds.mClientArea.Width() <= 1 || bounds.mClientArea.Height() <= 1) {
++    // If we don't have gdkwindow bounds, assume we take the whole toplevel.
++    bounds.mClientArea = toplevelBounds;
++  }
++
++  bounds.mClientMargin = {};
++  return bounds;
++}
++#endif
++
+ void nsWindow::RecomputeBounds(bool aScaleChange) {
+   LOG("RecomputeBounds() scale change %d", aScaleChange);
+   mPendingBoundsChange = false;
+@@ -1917,6 +1966,10 @@
+   }
+   gtk_window_set_title(GTK_WINDOW(mShell), (const char*)titleUTF8.get());
+ 
++#ifdef __OHOS__
++  FirefoxOHOSWindowTitleChanged(GetGtkWidget(), (const char*)titleUTF8.get());
++#endif
++
+   return NS_OK;
+ }
+ 
+@@ -4381,7 +4434,17 @@
+     // With popup windows, we want to set their position.
+     // Place them immediately on X11 and save initial popup position
+     // on Wayland as we place Wayland popup on show.
+-    if (GdkIsX11Display()) {
++    //
++    // override-redirect popup positioned by us, no window manager). It used
++    // to fall through both branches, so the initial position only ever
++    // reached GDK when some later Resize()/Move() happened to change a
++    // value — ResizeInt() bails out early when the requested rect already
++    // equals mLastSizeRequest/mLastMoveRequest. On the second and later
++    // openings of the same menu the rect is already final, nothing called
++    // NativeMoveResize(), and the popup stayed at its (0,0) creation
++    // position: the hamburger panel was composited into the window's
++    // top-left corner instead of under the toolbar button.
++    if (GdkIsX11Display() || GdkIsOHOSDisplay()) {
+       NativeMoveResize(/* move */ true, /* resize */ false);
+     }
+   } else {  // must be WindowType::TopLevel
+@@ -4394,6 +4457,14 @@
+     GtkWindowGroup* group = gtk_window_group_new();
+     gtk_window_group_add_window(group, GTK_WINDOW(mShell));
+     g_object_unref(group);
++
++#ifdef __OHOS__
++    // surface）；后续 toplevel 请 ArkTS 建 OHOS 子窗口，其 XComponent
++    static int sOhosToplevelCount = 0;
++    if (++sOhosToplevelCount > 1) {
++      FirefoxOHOSWindowRequestEmit();
++    }
++#endif
+   }
+ 
+   if (mAlwaysOnTop) {
+@@ -4572,11 +4643,18 @@
+ 
+   g_signal_connect(mShell, "destroy", G_CALLBACK(widget_destroy_cb), nullptr);
+ 
+-  // We create input contexts for all containers, except for
+-  // toplevel popup windows
+-  if (mWindowType != WindowType::Popup) {
+-    mIMContext = new IMContextWrapper(this);
+-  }
++  // IMContext. Without it GetNativeTextEventDispatcherListener()
++  // returns null, TextEventDispatcher::BeginNativeInputTransaction()
++  // fails, and every key event dispatched into a popup is dropped
++  // ("stopped dispatching eKeyDown ... failed to initialize
++  // TextEventDispatcher"). VERIFIED (KeyboardHandler log): with this
++  // fix the menupopup Down key is now dispatched ("dispatched eKeyDown
++  // event ... event was consumed") instead of dropped. The menu
++  // content is not editable, so no soft keyboard is triggered.
++  // (Remaining gap: the menupopup must also hold DOM focus for the
++  // arrow key to move the menu selection — see the gdk-ohos key
++  // routing note.)
++  mIMContext = new IMContextWrapper(this);
+ 
+   // A popup attached to a modal parent window doesn't get mouse events
+   // from Gtk as they'are directed to the modal parent. This is usually solved
+@@ -4788,7 +4866,9 @@
+ 
+   // Set position to hidden window on X11 may fail, so save the position
+   // and move it when it's shown.
+-  if (aMoved && GdkIsX11Display() && IsPopup() &&
++  // override-redirect shell with no window manager, so a move requested while
++  // it is still unmapped would be undone by the (0,0) creation geometry.
++  if (aMoved && (GdkIsX11Display() || GdkIsOHOSDisplay()) && IsPopup() &&
+       !gtk_widget_get_visible(GTK_WIDGET(mShell))) {
+     mX11HiddenPopupPositioned = true;
+     mClientArea.MoveTo(mLastMoveRequest);
+@@ -5348,6 +5428,10 @@
+     }
+   }
+ 
++#ifdef __OHOS__
++  FirefoxOHOSWindowFullscreenChanged(GetGtkWidget(), aFullScreen ? 1 : 0);
++#endif
++
+   MOZ_ASSERT(mLastSizeModeBeforeFullscreen != nsSizeMode_Fullscreen);
+   return NS_OK;
+ }
+@@ -6493,12 +6577,53 @@
+ 
+ #endif /* #ifdef ACCESSIBILITY */
+ 
++#ifdef __OHOS__
++// its callback in; nsWindow::SetInputContext invokes it whenever the IME
++// state flips with the editable focus (address bar / text field).
++extern "C" __attribute__((visibility("default"))) void (*gdk_ohos_notify_ime_focus)(
++    bool enabled) = nullptr;
++
++// panel, ...) is open — maintained by layout/xul's nsXULPopupManager
++// (linked into the same binary). While non-zero, SetInputContext suppresses
++// the soft-keyboard "show" so a web page's auto-focused input field cannot
++// re-open the OSK and steal arrow/Enter keys from the open chrome panel.
++// (widget must not include layout/xul headers — that would invert the
++// module dependency — hence the exported global.)
++extern "C" __attribute__((visibility("default"))) int32_t
++    g_ohos_interactive_popup_open = 0;
++
++// nsXULPopupManager 在 Panel 打开时写入、最后一个 Panel 关闭时清空.
++// 面板打开期间 nsFocusManager::SetFocusInner 用它把 DOM 焦点钉在 chrome
++// 面板文档上: 网页 (如百度搜索框) 的自动重聚焦不得把焦点移到 content
++// 文档, 否则方向键/Enter 的按键路由被从打开的面板抢走. 用 void* 存储以
++// 避免 widget→dom 的类型依赖 (同 g_ohos_interactive_popup_open 的跨层手法).
++extern "C" __attribute__((visibility("default"))) void*
++    g_ohos_popup_doc = nullptr;
++#endif
++
+ void nsWindow::SetInputContext(const InputContext& aContext,
+                                const InputContextAction& aAction) {
+   if (!mIMContext) {
+     return;
+   }
+   mIMContext->SetInputContext(this, &aContext, &aAction);
++  // (地址栏/文本框 ENABLED, 失焦 DISABLED), 经导出函数通知 OHOS 侧
++  // attach+ShowKeyboard / Hide+Detach。桌面 GTK 后端无此需求, OHOS 专用。
++#ifdef __OHOS__
++  // popup nsWindow 会以 Enabled 的 IMEState 走到这里, 造成"点菜单即弹
++  // 键盘"; 软键盘只应由主窗口内容(地址栏/网页输入框)的焦点状态驱动。
++  if (!IsPopup() && gdk_ohos_notify_ime_focus) {
++    bool enabled = aContext.mIMEState.mEnabled == IMEEnabled::Enabled ||
++                   aContext.mIMEState.mEnabled == IMEEnabled::Password;
++    // 搜索框自动聚焦) 重新聚焦会经这里请求弹 OSK → 硬件按键被路由到 IME,
++    // chrome 菜单收不到 Down/Enter. 面板打开期间强制 OSK 关闭 (允许 hide,
++    // 抑制 show); 面板关闭 (计数归零) 后恢复正常行为.
++    if (enabled && g_ohos_interactive_popup_open > 0) {
++      enabled = false;
++    }
++    gdk_ohos_notify_ime_focus(enabled);
++  }
++#endif
+ }
+ 
+ InputContext nsWindow::GetInputContext() {
+@@ -6655,7 +6780,18 @@
+   mCompositorWidgetDelegate =
+       delegate ? delegate->AsPlatformSpecificDelegate() : nullptr;
+ 
+-  if (mCompositorWidgetDelegate && GdkIsX11Display()) {
++#ifdef __OHOS__
++  // nsWindow::ResumeCompositorImpl(), which 158 upstream removed; the only
++  // surviving SendResume site is X11-gated. The OHOS GDK backend is neither
++  // X11 nor Wayland, so without this branch the render thread stays paused
++  // forever (UpdateAndRender aRender 0) and nothing is ever presented
++  // (white client area, "no dirty toplevel" warnings).
++  const bool resumeCompositor = !!mCompositorWidgetDelegate;
++#else
++  const bool resumeCompositor =
++      mCompositorWidgetDelegate && GdkIsX11Display();
++#endif
++  if (resumeCompositor) {
+     CompositorBridgeChild* remoteRenderer = GetRemoteRenderer();
+     MOZ_RELEASE_ASSERT(remoteRenderer);
+     remoteRenderer->SendResume();
+@@ -7272,8 +7408,60 @@
+   return NS_OK;
+ }
+ 
++#ifdef __OHOS__
++// nsWindowWayland subclasses, and the static factory CreateWindow() below only
++// instantiates a window under MOZ_X11 / MOZ_WAYLAND. The OpenHarmony GDK
++// backend is neither (gdkconfig.h undefines every GDK_WINDOWING_* macro and
++// the OHOS mozconfig builds with MOZ_X11=MOZ_WAYLAND=0), so the factory
++// returned nullptr. MOZ_DIAGNOSTIC_ASSERT is compiled out in release builds,
++// so AppWindow::Initialize() silently got a null widget -> every chrome
++// window creation failed with NS_OK + null -> Services.ww.openWindow()
++// returned null -> BrowserWindowTracker "win is null" TypeError -> the engine
++// shut itself down ~2 s after launch. Reintroduce an OHOS subclass
++// implementing the three pure-virtual platform hooks with the fallback
++// behaviour the monolithic 146 window used on this backend.
++class nsWindowOHOS final : public nsWindow {
++ public:
++  void CreateNative() override;
++  void DestroyNative() override;
++  void NativeShow(bool aAction) override;
++
++ protected:
++  ~nsWindowOHOS() = default;
++};
++
++void nsWindowOHOS::CreateNative() {
++  LOG("nsWindowOHOS::CreateNative()");
++  // mShell/mContainer are realized before nsWindow::Create() calls this, so
++  // mGdkWindow is live; publish it to the window's surface provider the same
++  // way nsWindowWayland does (WindowSurfaceProvider::Initialize(nsWindow*) is
++  // compiled under __OHOS__).
++  mSurfaceProvider.Initialize(RefPtr<nsWindow>(this));
++}
++
++void nsWindowOHOS::DestroyNative() { LOG("nsWindowOHOS::DestroyNative()"); }
++
++void nsWindowOHOS::NativeShow(bool aAction) {
++  if (aAction) {
++    // unset our flag now that our window has been shown
++    mNeedsShow = true;
++    auto removeShow = MakeScopeExit([&] { mNeedsShow = false; });
++    LOG("nsWindowOHOS::NativeShow show");
++    gtk_widget_show(mShell);
++  } else {
++    LOG("nsWindowOHOS::NativeShow hide");
++    gtk_widget_hide(mShell);
++  }
++}
++#endif
++
+ static already_AddRefed<nsIWidget> CreateWindow() {
+   nsCOMPtr<nsIWidget> window;
++#ifdef __OHOS__
++  // The OHOS GDK backend is the only display built into this tree
++  // (GDK_BACKEND=ohos); no runtime display check is needed.
++  window = new nsWindowOHOS();
++#endif
+ #ifdef MOZ_WAYLAND
+   if (GdkIsWaylandDisplay()) {
+     window = new nsWindowWayland();
+--- a/widget/gtk/nsWindow.h
++++ b/widget/gtk/nsWindow.h
+@@ -89,7 +89,11 @@
+ 
+ #endif /* MOZ_LOGGING */
+ 
+-#if defined(MOZ_WAYLAND) && !defined(MOZ_X11)
++// OpenHarmony port: OHOS builds have neither MOZ_X11 nor MOZ_WAYLAND (GDK
++// ohos backend), but nsWindow still uses the X11 `Window` type in a few
++// APIs (GetX11Window etc.). Define it as uintptr_t whenever X11 is absent;
++// desktop Linux (MOZ_X11 defined) is unaffected.
++#if !defined(MOZ_X11)
+ typedef uintptr_t Window;
+ #endif
+ 
+@@ -247,6 +251,12 @@
+ #ifdef MOZ_WAYLAND
+     static Bounds ComputeWayland(const nsWindow*);
+ #endif
++#ifdef __OHOS__
++    // nor Wayland; the client area is the raw window geometry with no CSD
++    // margin (system decorations are drawn by the WMS outside the
++    // XComponent surface).
++    static Bounds ComputeOHOS(const nsWindow*);
++#endif
+   };
+   void SchedulePendingBounds();
+   void MaybeRecomputeBounds();
+--- a/widget/gtk/nsGtkKeyUtils.cpp
++++ b/widget/gtk/nsGtkKeyUtils.cpp
+@@ -2187,7 +2187,22 @@
+   static const long MAX_UNICODE = 0x10FFFF;
+ 
+   // we're supposedly printable, let's try to convert
++#ifdef MOZ_X11
+   long ucs = keysym2ucs(aGdkKeyEvent->keyval);
++#else
++  // OpenHarmony: no X11 keysym table (widget/x11 is not built without
++  // MOZ_X11/MOZ_WAYLAND). The OHOS keymap is identity
++  // (keyval == hardware_keycode), and the bridge injects either Unicode
++  // keyvals (0x01000000 + codepoint, for soft-keyboard/IME text) or plain
++  // ASCII keyvals (for the hardware-keyboard map). Decode both directly.
++  long ucs = -1;
++  guint kv = aGdkKeyEvent->keyval;
++  if ((kv & 0xff000000) == 0x01000000) {
++    ucs = kv & 0x00ffffff;
++  } else if (kv >= 0x0020 && kv < 0x007f) {
++    ucs = kv;
++  }
++#endif
+   if ((ucs != -1) && (ucs < MAX_UNICODE)) {
+     return ucs;
+   }
+@@ -2198,6 +2213,7 @@
+ 
+ uint32_t KeymapWrapper::GetCharCodeFor(const GdkEventKey* aGdkKeyEvent,
+                                        guint aGdkModifierState, gint aGroup) {
++#ifdef MOZ_X11
+   guint keyval;
+   if (!gdk_keymap_translate_keyboard_state(
+           mGdkKeymap, aGdkKeyEvent->hardware_keycode,
+@@ -2210,6 +2226,17 @@
+   tmpEvent.keyval = keyval;
+   tmpEvent.group = aGroup;
+   return GetCharCodeFor(&tmpEvent);
++#else
++  // OpenHarmony: the keymap is identity and hardware_keycode is a 16-bit
++  // truncation of the injected keyval (guint16), so re-deriving the keyval
++  // from it would destroy Unicode keyvals (0x01000000 + codepoint) carried
++  // by soft-keyboard input. Use the event's own keyval instead (the OHOS
++  // GDK display preserves it).
++  GdkEventKey tmpEvent = *aGdkKeyEvent;
++  tmpEvent.state = aGdkModifierState;
++  tmpEvent.group = aGroup;
++  return GetCharCodeFor(&tmpEvent);
++#endif
+ }
+ 
+ uint32_t KeymapWrapper::GetUnmodifiedCharCodeFor(
+--- a/widget/gtk/nsClipboard.cpp
++++ b/widget/gtk/nsClipboard.cpp
+@@ -14,6 +14,10 @@
+ #  include "RetrievalContextWayland.h"
+ #  include "nsWaylandDisplay.h"
+ #endif
++#ifdef __OHOS__
++// neither MOZ_X11 nor MOZ_WAYLAND.
++#  include "RetrievalContextGtk.h"
++#endif
+ #include <gtk/gtk.h>
+ 
+ #include "GRefPtr.h"
+@@ -205,6 +209,16 @@
+   if (!mContext) {
+     mContext = MakeRefPtr<RetrievalContextGtk>();
+   }
++#endif
++#ifdef __OHOS__
++  // MOZ_WAYLAND, so both blocks above compile out and mContext stayed null:
++  // clipboard writes worked (GtkClipboard), but every native read failed
++  // with NS_ERROR_FAILURE ("Ctrl+V pastes nothing").  The OHOS GDK backend
++  // implements the ICCCM selection/property protocol in-process, so the
++  // regular Gtk retrieval context works.
++  if (!mContext) {
++    mContext = MakeRefPtr<RetrievalContextGtk>();
++  }
+ #endif
+ 
+   nsCOMPtr<nsIObserverService> os = mozilla::services::GetObserverService();
+--- a/widget/gtk/nsFilePicker.cpp
++++ b/widget/gtk/nsFilePicker.cpp
+@@ -34,6 +34,21 @@
+ #include "nsReadableUtils.h"
+ #include "nsWindow.h"
+ #include "nsXULAppAPI.h"
++#ifdef __OHOS__
++#include <map>
++#include <mutex>
++#include <poll.h>
++#include <sys/inotify.h>
++#include <thread>
++#include <time.h>
++#include "mozilla/Atomics.h"
++#include "mozilla/Components.h"
++#include "nsComponentManagerUtils.h"
++#include "nsDirectoryServiceDefs.h"
++#include "nsDirectoryServiceUtils.h"
++#include "nsEscape.h"
++#include "nsThreadUtils.h"
++#endif
+ 
+ #undef LOG
+ #ifdef MOZ_LOGGING
+@@ -415,6 +430,11 @@
+   mIsOpen = true;
+   mCallback = aCallback;
+ 
++#ifdef __OHOS__
++  OpenOHOS(aCallback);
++  return NS_OK;
++#endif
++
+ #ifdef MOZ_ENABLE_DBUS
+   if (mPreferPortal) {
+     TryOpenPortal();
+@@ -980,4 +1000,347 @@
+   }
+ }
+ 
++//   open : ArkTS 打开所选文件 fd, 返回 /proc/self/fd/N 路径 (Gecko 直接读,
++//          fd 由 ArkTS 侧保活);
++//   save : Gecko 先在应用沙箱 TmpD 建暂存文件并把它作为 picker 结果返回,
++//          写入完成后由 inotify 监视线程发 "written" 事件, ArkTS 拷出到
++//          用户所选目标 URI。print.js 保存前有 预创建→关闭→删除 的探测
++//          序列, 监视以 400ms 事件静默防抖规避空文件误拷。
++#ifdef __OHOS__
++
++// FFXBridgeGlue.cpp 提供; 发射器由 libffxbridge 经
++// FirefoxOHOSFilePickerSetEmitter 注入, 未注入时请求被静默丢弃(等价取消)。
++// 引用声明必须带显式 default 可见性——lld 按全链接最严可见性合并,
++// 无属性声明会把定义降级为 LOCAL HIDDEN(真机 dynsym 实测)。
++extern "C" __attribute__((visibility("default"))) void
++FirefoxOHOSFilePickerEmit(const char* aJSON);
++
++namespace {
++
++struct OHOSPendingRequest {
++  RefPtr<nsFilePicker> mPicker;  // open 模式: resolve 时回填并 Done
++  nsCString mStagingDir;         // save 模式: 暂存目录
++  nsCString mStagingName;        // save 模式: 暂存文件名
++  nsString mTargetUri;           // save 模式: resolve 回填的用户目标 URI
++};
++
++std::mutex gOHOSPendingMutex;
++std::map<uint64_t, OHOSPendingRequest> gOHOSPending;
++mozilla::Atomic<uint64_t> gOHOSNextReqId(1);
++
++int64_t NowMsOHOS() {
++  struct timespec ts;
++  clock_gettime(CLOCK_MONOTONIC, &ts);
++  return int64_t(ts.tv_sec) * 1000 + ts.tv_nsec / 1000000;
++}
++
++void EscapeJSON(const nsACString& aIn, nsACString& aOut) {
++  for (uint32_t i = 0; i < aIn.Length(); ++i) {
++    char c = aIn[i];
++    if (c == '"' || c == '\\') {
++      aOut.Append('\\');
++      aOut.Append(c);
++    } else if (c == '\n') {
++      aOut.AppendLiteral("\\n");
++    } else {
++      aOut.Append(c);
++    }
++  }
++}
++
++already_AddRefed<nsIFile> NewLocalFileOHOS(const nsAString& aPath) {
++  nsCOMPtr<nsIFile> f = do_CreateInstance("@mozilla.org/file/local;1");
++  if (!f || NS_FAILED(f->InitWithPath(aPath))) {
++    return nullptr;
++  }
++  return f.forget();
++}
++
++}  // namespace
++
++void OHOS_FilePicker_OnResolve(int64_t aId, bool aOk, const char* aPathsNL) {
++  // aPathsNL: open 模式 = '\n' 分隔的可读路径; save 模式 = 目标 URI(取消为空)
++  nsTArray<nsString> paths;
++  if (aPathsNL) {
++    const char* p = aPathsNL;
++    while (*p) {
++      const char* e = strchr(p, '\n');
++      nsCString seg(p, e ? uint32_t(e - p) : uint32_t(strlen(p)));
++      paths.AppendElement(NS_ConvertUTF8toUTF16(seg));
++      if (!e) {
++        break;
++      }
++      p = e + 1;
++    }
++  }
++
++  RefPtr<nsFilePicker> picker;
++  bool isSave = false;
++  {
++    std::lock_guard<std::mutex> lock(gOHOSPendingMutex);
++    auto it = gOHOSPending.find(uint64_t(aId));
++    if (it == gOHOSPending.end()) {
++      return;
++    }
++    isSave = !it->second.mStagingDir.IsEmpty();
++    if (it->second.mPicker) {
++      picker = it->second.mPicker;
++    }
++    if (!isSave) {
++      gOHOSPending.erase(it);  // open: 立即出表
++    } else if (aOk && !paths.IsEmpty()) {
++      // save: 回填目标 URI。暂存路径已随 request 下发给 ArkTS(见 OpenOHOS),
++      // ArkTS 在 resolve 后自行轮询暂存文件并拷出, 此处无需再发事件。
++      it->second.mTargetUri = paths[0];
++    }
++  }
++
++  NS_DispatchToMainThread(NS_NewRunnableFunction(
++      "OHOSFilePickerResolve", [picker, aOk, paths = std::move(paths)]() {
++        if (picker) {
++          picker->DoneOHOS(aOk, paths);
++        }
++      }));
++}
++
++void nsFilePicker::OpenOHOS(nsIFilePickerShownCallback* aCallback) {
++  MOZ_ASSERT(mCallback == aCallback);
++  uint64_t id = gOHOSNextReqId++;
++  bool isSave = (mMode == nsIFilePicker::modeSave);
++
++  NS_ConvertUTF16toUTF8 title(mTitle);
++  NS_ConvertUTF16toUTF8 defaultName(mDefault);
++  if (defaultName.IsEmpty()) {
++    defaultName.Assign(isSave ? "download" : "file");
++  }
++
++  // save: 先建暂存目录 (请求 JSON 需携带暂存路径, ArkTS 据此轮询拷出)
++  nsCString stagingDir;
++  nsCString stagingName;
++  nsCString stagingFull;
++  OHOSPendingRequest pending;
++  pending.mPicker = this;
++
++  if (isSave) {
++    // HOME 由 libffxbridge 设为模块沙箱 cache (.../haps/entry/cache),
++    // ArkTS fileIo 可 stat/读取; NS_OS_TEMP_DIR 是应用级 base/cache,
++    // ArkTS 沙箱不可见 (真机 stat ENOENT, 2026-12-08 日志实证)。
++    nsCOMPtr<nsIFile> dir;
++    nsresult rv;
++    const char* home = getenv("HOME");
++    if (home && *home) {
++      if (RefPtr<nsIFile> f = NewLocalFileOHOS(NS_ConvertUTF8toUTF16(home))) {
++        dir = f;
++        rv = NS_OK;
++      } else {
++        rv = NS_ERROR_FAILURE;
++      }
++    } else {
++      nsCOMPtr<nsIFile> tmpDir;
++      rv = NS_GetSpecialDirectory(NS_OS_TEMP_DIR, getter_AddRefs(tmpDir));
++      if (NS_SUCCEEDED(rv)) {
++        rv = tmpDir->Clone(getter_AddRefs(dir));
++      }
++    }
++    if (NS_SUCCEEDED(rv)) {
++      nsAutoString sub;
++      sub.AppendPrintf("ohos-save-%llu", (unsigned long long)id);
++      dir->Append(sub);
++      // 可能残留上次进程/上次保存的目录; Create 命中 ALREADY_EXISTS 会让
++      // save picker 在发出请求前就同步取消 (表现为点击下载毫无反应)。
++      // CreateUnique 由 nsIFile 追加唯一后缀, 返回实际目录路径。
++      rv = dir->CreateUnique(nsIFile::DIRECTORY_TYPE, 0755);
++    }
++    if (NS_FAILED(rv)) {
++      DoneOHOS(false, nsTArray<nsString>());
++      return;
++    }
++    nsAutoString dir16;
++    dir->GetPath(dir16);
++    stagingDir = NS_ConvertUTF16toUTF8(dir16);
++    stagingName = defaultName;
++    for (uint32_t i = 0; i < stagingName.Length(); ++i) {
++      if (stagingName[i] == '/' || stagingName[i] == '\\') {
++        stagingName.BeginWriting()[i] = '_';
++      }
++    }
++    stagingFull = stagingDir;
++    stagingFull.Append('/');
++    stagingFull.Append(stagingName);
++    mOHOSStagingFile = stagingFull;
++  }
++
++  nsCString req;
++  req.AppendPrintf("{\"id\":%llu,\"mode\":%d,\"title\":\"",
++                   (unsigned long long)id, int(mMode));
++  EscapeJSON(title, req);
++  req.AppendLiteral("\",\"defaultName\":\"");
++  EscapeJSON(defaultName, req);
++  if (isSave && !stagingFull.IsEmpty()) {
++    // 轮询暂存文件尺寸并拷出——不再依赖 native→JS 的事件投递 (JS 线程
++    // 直调 TSF / 主线程 dispatch / 工作线程 std::thread 三种方式在真机
++    req.AppendLiteral("\",\"stagingPath\":\"");
++    EscapeJSON(stagingFull, req);
++  }
++  // nsIFilePicker 过滤器 (mFilters)。DocumentViewPicker 只支持后缀列表,
++  // 这里抽取 ".ext" 去重后随请求下发; open 模式没有任何过滤器时不下发,
++  // picker 保持显示全部文件。
++  nsTArray<nsCString> openExts;
++  if (!isSave) {
++    for (const nsCString& f : mFilters) {
++      nsCString remaining(f);
++      while (!remaining.IsEmpty()) {
++        int32_t semi = remaining.FindChar(';');
++        nsCString part;
++        if (semi >= 0) {
++          part = Substring(remaining, 0, semi);
++        } else {
++          part = remaining;
++        }
++        part.Trim(" \t");
++        if (part.Length() > 1 && part.CharAt(0) == '*' &&
++            part.CharAt(1) == '.') {
++          nsCString ext(Substring(part, 1));
++          if (!openExts.Contains(ext)) {
++            openExts.AppendElement(ext);
++          }
++        }
++        if (semi < 0) {
++          break;
++        }
++        remaining = Substring(remaining, semi + 1);
++      }
++      if (openExts.Length() > 32) {
++        break;
++      }
++    }
++  }
++  if (!openExts.IsEmpty()) {
++    req.AppendLiteral("\",\"filters\":[");
++    for (uint32_t i = 0; i < openExts.Length(); ++i) {
++      if (i > 0) {
++        req.Append(',');
++      }
++      req.Append('"');
++      req.Append(openExts[i]);
++      req.Append('"');
++    }
++    req.AppendLiteral("]}");
++  } else {
++    req.AppendLiteral("\"}");
++  }
++
++  {
++    std::lock_guard<std::mutex> lock(gOHOSPendingMutex);
++    gOHOSPending[id] = std::move(pending);
++  }
++
++  FirefoxOHOSFilePickerEmit(req.get());
++}
++
++void nsFilePicker::DoneOHOS(bool aOk, const nsTArray<nsString>& aPaths) {
++  ResultCode rc = aOk ? ResultCode::returnOK : ResultCode::returnCancel;
++  if (aOk) {
++    mFiles.Clear();
++    if (!mOHOSStagingFile.IsEmpty()) {
++      // save: 消费方(打印引擎/下载)直接写暂存文件
++      if (RefPtr<nsIFile> f =
++              NewLocalFileOHOS(NS_ConvertUTF8toUTF16(mOHOSStagingFile))) {
++        mFiles.AppendObject(f);
++      }
++    } else {
++      // open: ArkTS 保活的 fd 路径, 格式 "/proc/self/fd/N<TAB>原始 content URI"。
++      // 直接拿 fd 路径建 nsIFile 会让 File.name 变成 fd 号 (实测 "40"),
++      // 在 $HOME 下建同名符号链接指向 /proc/self/fd/N: 叶子名正确, open/stat
++      // 沿链接解析到 fd, 读取内容不受影响。
++      static uint64_t sOpenLinkSeq = 0;
++      nsCOMPtr<nsIFile> linkDir;
++      const char* home = getenv("HOME");
++      if (home && *home) {
++        if (RefPtr<nsIFile> d = NewLocalFileOHOS(NS_ConvertUTF8toUTF16(home))) {
++          nsAutoString sub;
++          sub.AppendPrintf("ohos-open-%llu",
++                           (unsigned long long)++sOpenLinkSeq);
++          d->Append(sub);
++          // CreateUnique: the sequence restarts at 1 each process, and a
++          // leftover ohos-open-1 from a previous run must not disable the
++          // real-name symlinks (it would silently fall back to fd names).
++          if (NS_SUCCEEDED(d->CreateUnique(nsIFile::DIRECTORY_TYPE, 0700))) {
++            linkDir = d;
++          }
++        }
++      }
++      nsTArray<nsString> usedNames;
++      for (const auto& p : aPaths) {
++        nsString fdPath(p);
++        nsString name;
++        int32_t tab = p.FindChar(u'\t');
++        if (tab >= 0) {
++          fdPath = Substring(p, 0, tab);
++          nsAutoString uriStr(Substring(p, tab + 1));
++          int32_t slash = uriStr.RFindChar(u'/');
++          if (slash >= 0) {
++            name = Substring(uriStr, slash + 1);
++          } else {
++            name = uriStr;
++          }
++          if (!name.IsEmpty()) {
++            nsAutoCString leaf8 = NS_ConvertUTF16toUTF8(name);
++            nsAutoCString unescaped;
++            // the input actually contains %XX; otherwise it returns the input
++            // unchanged. Copying |unescaped| unconditionally erased every name
++            // without percent-escapes (e.g. "http-dl.bin"), which silently
++            // fell back to the fd-number leaf name. Use the returned string.
++            const nsACString& decoded = NS_UnescapeURL(leaf8, 0, unescaped);
++            CopyUTF8toUTF16(decoded, name);
++          }
++        }
++        if (linkDir && !name.IsEmpty()) {
++          // 清理路径分隔符/控制字符; 重名追加序号, 避免覆盖链接。
++          for (uint32_t i = 0; i < name.Length(); ++i) {
++            char16_t c = name.CharAt(i);
++            if (c == u'/' || c == u'\\' || c < 0x20) {
++              name.Replace(i, 1, char16_t('_'));
++            }
++          }
++          nsString base(name);
++          int n = 1;
++          while (usedNames.Contains(name)) {
++            name = base;
++            name.AppendPrintf(" (%d)", ++n);
++          }
++          usedNames.AppendElement(name);
++          nsAutoString linkPath;
++          linkDir->GetPath(linkPath);
++          linkPath.Append(u'/');
++          linkPath.Append(name);
++          nsCString target = NS_ConvertUTF16toUTF8(fdPath);
++          nsCString link = NS_ConvertUTF16toUTF8(linkPath);
++          if (symlink(target.get(), link.get()) == 0) {
++            if (RefPtr<nsIFile> f = NewLocalFileOHOS(linkPath)) {
++              mFiles.AppendObject(f);
++              continue;
++            }
++          }
++        }
++        if (RefPtr<nsIFile> f = NewLocalFileOHOS(fdPath)) {
++          mFiles.AppendObject(f);
++        }
++      }
++    }
++    if (mFiles.Count() > 0) {
++      nsCOMPtr<nsIURI> uri;
++      if (NS_SUCCEEDED(NS_NewFileURI(getter_AddRefs(uri), mFiles[0])) && uri) {
++        nsAutoCString spec;
++        uri->GetSpec(spec);
++        mFileURL = spec;
++      }
++    }
++  }
++  mIsOpen = false;
++  DoneCommon(rc, std::move(mCallback));
++}
++
++#endif  // __OHOS__
++
+ #undef LOG
+--- a/widget/gtk/nsFilePicker.h
++++ b/widget/gtk/nsFilePicker.h
+@@ -45,6 +45,13 @@
+ 
+   static void Shutdown();
+ 
++#ifdef __OHOS__
++  // 宿主, 打开/保存(含打印导出 PDF 的 modeSave)统一经 FFXBridgeGlue →
++  // libffxbridge(napi 线程安全函数) → ArkTS DocumentViewPicker 完成。
++  void OpenOHOS(nsIFilePickerShownCallback* aCallback);
++  void DoneOHOS(bool aOk, const nsTArray<nsString>& aPaths);
++#endif
++
+  protected:
+   virtual ~nsFilePicker();
+ 
+@@ -69,6 +76,11 @@
+ 
+   void DoneCommon(ResultCode, nsCOMPtr<nsIFilePickerShownCallback>);
+ 
++#ifdef __OHOS__
++  // save 模式: Gecko 实际写入的沙箱暂存文件绝对路径 (OpenOHOS 时回填)
++  nsCString mOHOSStagingFile;
++#endif
++
+   RefPtr<nsWindow> mParentWidget;
+   nsCOMPtr<nsIFilePickerShownCallback> mCallback;
+   nsCOMArray<nsIFile> mFiles;
+@@ -94,4 +106,10 @@
+   bool mIsOpen = false;
+ };
+ 
++#ifdef __OHOS__
++// FFXBridgeGlue::FirefoxOHOSFilePickerResolve 转发进来 (ArkTS JS 线程);
++// 内部 NS_DispatchToMainThread 回 Gecko 主线程填结果并触发 Done 回调。
++void OHOS_FilePicker_OnResolve(int64_t aId, bool aOk, const char* aPathsNL);
++#endif
++
+ #endif
+--- a/widget/gtk/WidgetUtilsGtk.cpp
++++ b/widget/gtk/WidgetUtilsGtk.cpp
+@@ -114,6 +114,18 @@
+          G_TYPE_CHECK_INSTANCE_TYPE(display, sGdkX11DisplayGetType());
+ }
+ 
++// no window manager), exactly like X11. Without this check the toolkit code
++// treats OHOS as "neither X11 nor Wayland" and silently skips every
++// popup-positioning step, so a popup whose Create() rect is already final
++// (no later move/resize to trigger NativeMoveResize) stays at (0,0) and the
++// menu is composited into the window's top-left corner.
++bool GdkIsOHOSDisplay(GdkDisplay* display) {
++  static auto sGdkOhosDisplayGetType =
++      (GType (*)())dlsym(RTLD_DEFAULT, "gdk_ohos_display_get_type");
++  return sGdkOhosDisplayGetType &&
++         G_TYPE_CHECK_INSTANCE_TYPE(display, sGdkOhosDisplayGetType());
++}
++
+ bool IsXWaylandProtocol() {
+   static bool isXwayland = [] {
+     return !GdkIsWaylandDisplay() && !!getenv("WAYLAND_DISPLAY");
+@@ -134,6 +146,13 @@
+   return isX11Display;
+ }
+ 
++bool GdkIsOHOSDisplay() {
++  static bool isOhosDisplay = gdk_display_get_default()
++                                  ? GdkIsOHOSDisplay(gdk_display_get_default())
++                                  : false;
++  return isOhosDisplay;
++}
++
+ GdkDevice* GdkGetPointer() {
+   GdkDisplay* display = gdk_display_get_default();
+   GdkDeviceManager* deviceManager = gdk_display_get_device_manager(display);
+--- a/widget/gtk/WidgetUtilsGtk.h
++++ b/widget/gtk/WidgetUtilsGtk.h
+@@ -30,9 +30,11 @@
+ 
+ bool GdkIsWaylandDisplay(GdkDisplay* display);
+ bool GdkIsX11Display(GdkDisplay* display);
++bool GdkIsOHOSDisplay(GdkDisplay* display);
+ 
+ bool GdkIsWaylandDisplay();
+ bool GdkIsX11Display();
++bool GdkIsOHOSDisplay();
+ 
+ bool IsXWaylandProtocol();
+ 
+--- a/widget/gtk/GfxInfo.cpp
++++ b/widget/gtk/GfxInfo.cpp
+@@ -37,6 +37,11 @@
+ #include "nsWhitespaceTokenizer.h"
+ #include "prenv.h"
+ 
++#ifdef __OHOS__
++// OpenHarmony: no X11/Wayland, skip platform-specific includes below
++#  define OHOS_NO_DISPLAY_PROTOCOL 1
++#endif
++
+ #ifdef MOZ_WAYLAND
+ #  include "nsWaylandDisplay.h"
+ #endif
+--- a/widget/gtk/MPRISServiceHandler.cpp
++++ b/widget/gtk/MPRISServiceHandler.cpp
+@@ -5,6 +5,78 @@
+ 
+ #include "MPRISServiceHandler.h"
+ 
++#ifdef MOZ_ENABLE_DBUS
++#  define OHOS_HAS_DBUS 1
++#endif
++
++#ifdef MOZ_ENABLE_DBUS
++#  define OHOS_HAS_DBUS 1
++#endif
++
++#ifdef MOZ_ENABLE_DBUS
++#  define OHOS_HAS_DBUS 1
++#endif
++
++#ifdef MOZ_ENABLE_DBUS
++#  define OHOS_HAS_DBUS 1
++#endif
++
++#ifdef MOZ_ENABLE_DBUS
++#  define OHOS_HAS_DBUS 1
++#endif
++
++#ifdef MOZ_ENABLE_DBUS
++#  define OHOS_HAS_DBUS 1
++#endif
++
++#ifdef MOZ_ENABLE_DBUS
++#  define OHOS_HAS_DBUS 1
++#endif
++
++#ifdef MOZ_ENABLE_DBUS
++#  define OHOS_HAS_DBUS 1
++#endif
++
++#ifdef MOZ_ENABLE_DBUS
++#  define OHOS_HAS_DBUS 1
++#endif
++
++#ifdef MOZ_ENABLE_DBUS
++#  define OHOS_HAS_DBUS 1
++#endif
++
++#ifdef MOZ_ENABLE_DBUS
++#  define OHOS_HAS_DBUS 1
++#endif
++
++#ifdef MOZ_ENABLE_DBUS
++#  define OHOS_HAS_DBUS 1
++#endif
++
++#ifdef MOZ_ENABLE_DBUS
++#  define OHOS_HAS_DBUS 1
++#endif
++
++#ifdef MOZ_ENABLE_DBUS
++#  define OHOS_HAS_DBUS 1
++#endif
++
++#ifdef MOZ_ENABLE_DBUS
++#  define OHOS_HAS_DBUS 1
++#endif
++
++#ifdef MOZ_ENABLE_DBUS
++#  define OHOS_HAS_DBUS 1
++#endif
++
++#ifdef MOZ_ENABLE_DBUS
++#  define OHOS_HAS_DBUS 1
++#endif
++
++#ifdef MOZ_ENABLE_DBUS
++#  define OHOS_HAS_DBUS 1
++#endif
++
+ #include <stdint.h>
+ 
+ #include <unordered_map>
+--- a/widget/InProcessCompositorWidget.cpp
++++ b/widget/InProcessCompositorWidget.cpp
+@@ -16,7 +16,13 @@
+ // macOS doesn't have a platform-specific in process compositor,
+ // so it uses this implementation to create a generic in process
+ // compositor, when requested.
+-#if !defined(MOZ_WIDGET_SUPPORTS_OOP_COMPOSITING) || defined(XP_MACOSX)
++// OpenHarmony port: GTK toolkit (GDK ohos backend) has no
++// MOZ_WIDGET_SUPPORTS_OOP_COMPOSITING, but provides its own
++// CompositorWidget::CreateLocal in widget/gtk/InProcessGtkCompositorWidget.cpp
++// (also handles HeadlessCompositorWidget). Without this exclusion both
++// definitions land in libxul → ld.lld "duplicate symbol" error.
++#if (!defined(MOZ_WIDGET_SUPPORTS_OOP_COMPOSITING) || defined(XP_MACOSX)) && \
++    !defined(MOZ_WIDGET_GTK)
+ /* static */
+ RefPtr<CompositorWidget> CompositorWidget::CreateLocal(
+     const CompositorWidgetInitData& aInitData,
+--- a/widget/InputData.cpp
++++ b/widget/InputData.cpp
+@@ -86,7 +86,9 @@
+   if (mAngle) {
+     touch->mAngle = mAngle;
+   } else {
+-    touch->mTilt.emplace(mTiltX, mTiltY);
++    // parenthesized placement-new T(...), which fails for aggregates on
++    // clang 15 (P0960). Brace-initialize the aggregate explicitly.
++    touch->mTilt.emplace(WidgetPointerHelper::Tilt{mTiltX, mTiltY});
+   }
+   touch->twist = mTwist;
+   return touch.forget();

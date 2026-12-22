@@ -1,0 +1,932 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Firefox for OpenHarmony <dev@firefox-ohos.invalid>
+Date: Thu, 1 Jan 2026 00:00:00 +0000
+Subject: [PATCH] gfx: EGL compositor on the OpenHarmony native window
+
+---
+ 13 file(s) changed, 653 insertion(s)(+), 22 deletion(s)(-)
+
+--- a/gfx/gl/GLContextProviderEGL.cpp
++++ b/gfx/gl/GLContextProviderEGL.cpp
+@@ -2,6 +2,18 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ 
++#ifdef __OHOS__
++#  include "nspr.h"
++#  include <cstdio>
++#  include <cstring>
++// surface before Gecko creates its own on the same native window.
++// Default visibility is required: libxul links with a hidden-by-default
++// version script, so the reference must be dynamically bindable to the
++// exported symbol in libgdk-3.so.
++extern "C" void gdk_ohos_release_egl_ownership(void)
++    __attribute__((visibility("default")));
++#endif
++
+ #if defined(MOZ_WIDGET_GTK)
+ #  define GET_NATIVE_WINDOW_FROM_REAL_WIDGET(aWidget) \
+     ((EGLNativeWindowType)aWidget->GetNativeData(NS_NATIVE_EGL_WINDOW))
+@@ -234,6 +246,31 @@
+ 
+   bool doubleBuffered = true;
+ 
++#ifdef __OHOS__
++  {
++    // One-shot probe: fence/dma-buf relevant EGL extensions, for the
++    static bool sExtDumped = false;
++    if (!sExtDumped) {
++      sExtDumped = true;
++      const char* exts = reinterpret_cast<const char*>(
++          egl->mLib->fQueryString(egl->mDisplay, LOCAL_EGL_EXTENSIONS));
++      const bool hasFenceSync =
++          exts && strstr(exts, "EGL_KHR_fence_sync");
++      const bool hasNatFence =
++          exts && strstr(exts, "EGL_ANDROID_native_fence_sync");
++      const bool hasKHRImage =
++          exts && strstr(exts, "EGL_KHR_image");
++      const bool hasKHRImageBase =
++          exts && strstr(exts, "EGL_KHR_image_base");
++      fprintf(stderr,
++              "[OHOS-GL] ext probe: fence_sync=%d native_fence_sync=%d "
++              "khr_image=%d khr_image_base=%d\n",
++              (int)(!!hasFenceSync), (int)(!!hasNatFence),
++              (int)(!!hasKHRImage), (int)(!!hasKHRImageBase));
++    }
++  }
++#endif
++
+   EGLConfig config;
+   if (aHardwareWebRender && egl->mLib->IsANGLE()) {
+     // Force enable alpha channel to make sure ANGLE use correct framebuffer
+@@ -245,7 +282,12 @@
+     }
+   } else if (kIsLinux) {
+     const int bpp = 32;
+-    if (!CreateConfig(*egl, &config, bpp, false, aUseGles)) {
++    const bool cfgOk = CreateConfig(*egl, &config, bpp, false, aUseGles);
++#ifdef __OHOS__
++    fprintf(stderr, "[OHOS-GL] CreateConfig(bpp=%d gles=%d): ok=%d\n", bpp,
++            (int)aUseGles, (int)cfgOk);
++#endif
++    if (!cfgOk) {
+       gfxCriticalNote << "Failed to create EGLConfig for WebRender!";
+       return nullptr;
+     }
+@@ -260,6 +302,10 @@
+   EGLSurface surface = EGL_NO_SURFACE;
+   if (aWindow) {
+     surface = mozilla::gl::CreateSurfaceFromNativeWindow(*egl, aWindow, config);
++#ifdef __OHOS__
++    fprintf(stderr, "[OHOS-GL] CreateWindowSurface: surface=%p err=0x%04x\n",
++            (void*)surface, surface ? 0u : (unsigned)egl->mLib->fGetError());
++#endif
+     if (!surface) {
+       return nullptr;
+     }
+@@ -280,6 +326,10 @@
+   const auto desc = GLContextDesc{{flags}, false};
+   RefPtr<GLContextEGL> gl = GLContextEGL::CreateGLContext(
+       egl, desc, config, surface, aUseGles, config, &failureId);
++#ifdef __OHOS__
++  fprintf(stderr, "[OHOS-GL] CreateGLContext: gl=%p failureId=%s\n",
++          (void*)gl.get(), failureId.get());
++#endif
+   if (!gl) {
+     const auto err = egl->mLib->fGetError();
+     gfxCriticalNote << "Failed to create EGLContext!: " << gfx::hexa(err);
+@@ -323,6 +373,12 @@
+   return glContext.forget();
+ }
+ 
++#ifdef __OHOS__
++// surface exactly once per process, before Gecko creates its own surface
++// on the same native window (EGL_BAD_DISPLAY otherwise).
++static bool sOhosEglOwnershipReleased = false;
++#endif
++
+ /* static */
+ EGLSurface GLContextEGL::CreateEGLSurfaceForCompositorWidget(
+     widget::CompositorWidget* aCompositorWidget, const EGLConfig aConfig) {
+@@ -336,12 +392,31 @@
+   MOZ_ASSERT(aCompositorWidget);
+   EGLNativeWindowType window =
+       GET_NATIVE_WINDOW_FROM_COMPOSITOR_WIDGET(aCompositorWidget);
++#ifdef __OHOS__
++  // window surface once, before we take over this native window. Announce
++  // ownership via FFX_OHOS_GL_ACTIVE so GDK stops its CPU blit on the same
++  // window.
++  if (window && !sOhosEglOwnershipReleased) {
++    sOhosEglOwnershipReleased = true;
++    gdk_ohos_release_egl_ownership();
++  }
++#endif
+   if (!window) {
+     gfxCriticalNote << "window is null";
+     return EGL_NO_SURFACE;
+   }
+ 
+-  return mozilla::gl::CreateSurfaceFromNativeWindow(*egl, window, aConfig);
++  EGLSurface surface =
++      mozilla::gl::CreateSurfaceFromNativeWindow(*egl, window, aConfig);
++#ifdef __OHOS__
++  if (surface != EGL_NO_SURFACE) {
++    // surface and presents via eglSwapBuffers (RenderCompositorEGL). Tell
++    // the GTK3-OHOS backend to stop RequestBuffer/FlushBuffer on the same
++    // native window — two presenters corrupt the buffer stream.
++    PR_SetEnv("FFX_OHOS_GL_ACTIVE=1");
++  }
++#endif
++  return surface;
+ }
+ 
+ GLContextEGL::GLContextEGL(const std::shared_ptr<EglDisplay> egl,
+@@ -1014,7 +1089,29 @@
+   if (aCompositorWidget) {
+     window = GET_NATIVE_WINDOW_FROM_COMPOSITOR_WIDGET(aCompositorWidget);
+   }
+-  return GLContextEGLFactory::Create(window, aHardwareWebRender);
++#ifdef __OHOS__
++  if (window) {
++    // left its EGL window surface alive on this very native window — the
++    // window's buffer stream holds only one EGL surface, so our
++    // eglCreateWindowSurface would fail with EGL_BAD_DISPLAY. Release it
++    // first. If GL init fails below, GDK falls back to its CPU blit
++    // (the release sets g_gpu.active=FALSE), so the software path still
++    // presents — no black screen.
++    gdk_ohos_release_egl_ownership();
++  }
++#endif
++  RefPtr<GLContext> gl = GLContextEGLFactory::Create(window, aHardwareWebRender);
++#ifdef __OHOS__
++  if (gl) {
++    // surface on the XComponent and presents every frame via
++    // eglSwapBuffers (RenderCompositorEGL). Handshake with the GDK OHOS
++    // backend, which must stop RequestBuffer/FlushBuffer on the same native
++    // window — two presenters corrupt the buffer stream. If GL init fails
++    // above, this is never set and the backend keeps its CPU blit path.
++    PR_SetEnv("FFX_OHOS_GL_ACTIVE=1");
++  }
++#endif
++  return gl.forget();
+ }
+ 
+ EGLSurface GLContextEGL::CreateCompatibleSurface(void* aWindow) const {
+--- a/gfx/gl/GLLibraryEGL.cpp
++++ b/gfx/gl/GLLibraryEGL.cpp
+@@ -581,6 +581,15 @@
+   }
+ #  endif
+ 
++#ifdef __OHOS__
++  // points are no-ops in app processes (probe: glCreateShader -> 0,
++  // GL_RENDERER -> NULL). libGLESv3.so is the NDK entry point that
++  // connects to the real driver (Mali-G610) — same choice as the
++  // GTK3-OHOS backend (gdkwindow-ohos.c ohos_gpu_init).
++  if (!mGLLibrary) {
++    mGLLibrary = PR_LoadLibrary("libGLESv3.so");
++  }
++#endif
+   if (!mGLLibrary) {
+     mGLLibrary = PR_LoadLibrary(GLES2_LIB);
+   }
+--- a/gfx/thebes/gfxPlatform.cpp
++++ b/gfx/thebes/gfxPlatform.cpp
+@@ -4068,6 +4068,14 @@
+                                            const char* aMessage,
+                                            const nsACString& aFailureId,
+                                            bool aCrashAfterFinalFallback) {
++#ifdef __OHOS__
++  // build; surface the fallback reason explicitly.
++  nsCString failIdC(aFailureId);
++  printf_stderr("[OHOS-GL] FallbackFromAcceleration: status=%d msg=%s "
++                "failureId=%s\n",
++                int(aStatus), aMessage ? aMessage : "(null)",
++                failIdC.get());
++#endif
+   // We always want to ensure (Hardware) WebRender is disabled.
+   if (gfxConfig::IsEnabled(Feature::WEBRENDER)) {
+     gfxConfig::GetFeature(Feature::WEBRENDER)
+--- a/gfx/thebes/gfxPlatformGtk.cpp
++++ b/gfx/thebes/gfxPlatformGtk.cpp
+@@ -12,6 +12,15 @@
+ 
+ #include "GLContextProvider.h"
+ #include "VsyncSource.h"
++
++#ifdef __OHOS__
++#  include <dlfcn.h>
++#  include <string.h>
++// Types only — functions are resolved via dlsym at runtime, no link
++// dependency on libnative_vsync.so.
++#  include <native_vsync/native_vsync.h>
++#endif
++
+ #include "base/message_loop.h"
+ #include "base/task.h"
+ #include "base/thread.h"
+@@ -107,9 +116,18 @@
+   mIsX11Display = gfxPlatform::IsHeadless() ? false : GdkIsX11Display();
+   if (XRE_IsParentProcess()) {
+     InitX11EGLConfig();
++#ifdef __OHOS__
++    // so the glxtest-based X11_EGL feature can never become enabled and the
++    // GLX provider has no GLX available either — force the EGL provider.
++    // The system EGL (dlopen "libEGL.so", eglGetDisplay(0)) is present on
++    // device; the compositor surface is the app's XComponent (OHNativeWindow),
++    // see GtkCompositorWidget::GetEGLNativeWindow.
++    gfxVars::SetUseEGL(true);
++#else
+     if (IsWaylandDisplay() || gfxConfig::IsEnabled(Feature::X11_EGL)) {
+       gfxVars::SetUseEGL(true);
+     }
++#endif
+     InitDmabufConfig();
+     if (gfxConfig::IsEnabled(Feature::DMABUF)) {
+       gfxVars::SetUseDMABuf(true);
+@@ -939,9 +957,184 @@
+ };
+ #endif
+ 
++#ifdef __OHOS__
++// (system compositor frame callbacks) instead of the 60Hz software timer.
++// The library is loaded at runtime (dlopen) — the build keeps its
++// zero-static-linking design for NDK libs; libnative_vsync.so resolves
++// from the app linker namespace's platformsdk dir at runtime.
++//
++// OH_NativeVSync_RequestFrame is one-shot: the callback re-arms itself
++// while vsync is enabled. RequestFrame/re-arm may run on different
++// threads (main vs the system vsync thread) — handle ops are thread-safe
++// and VsyncSource::NotifyVsync is guarded by DataMutex.
++class OhosVsyncSource final : public VsyncSource {
++ public:
++  OhosVsyncSource()
++      : mVsyncEnabledLock("OhosVsyncEnabledLock"),
++        mVsyncEnabled(false),
++        mShutdown(false),
++        mVsyncRate(TimeDuration::FromMilliseconds(16.67)),
++        mVsync(nullptr) {
++    MOZ_ASSERT(NS_IsMainThread());
++  }
++
++  virtual ~OhosVsyncSource() { MOZ_ASSERT(NS_IsMainThread()); }
++
++  bool Setup() {
++    MOZ_ASSERT(NS_IsMainThread());
++    if (mVsync) {
++      return true;
++    }
++
++    void* lib = dlopen("libnative_vsync.so", RTLD_NOW | RTLD_LOCAL);
++    if (!lib) {
++      gfxCriticalNote << "OhosVsync: dlopen libnative_vsync.so failed: "
++                      << dlerror();
++      return false;
++    }
++
++    mFnCreate = reinterpret_cast<FnCreate>(
++        dlsym(lib, "OH_NativeVSync_Create"));
++    mFnDestroy = reinterpret_cast<FnDestroy>(
++        dlsym(lib, "OH_NativeVSync_Destroy"));
++    mFnRequestFrame = reinterpret_cast<FnRequestFrame>(
++        dlsym(lib, "OH_NativeVSync_RequestFrame"));
++    if (!mFnCreate || !mFnDestroy || !mFnRequestFrame) {
++      gfxCriticalNote << "OhosVsync: OH_NativeVSync symbols missing";
++      return false;
++    }
++
++    mVsync = mFnCreate("FirefoxVsync", sizeof("FirefoxVsync") - 1);
++    if (!mVsync) {
++      gfxCriticalNote << "OhosVsync: OH_NativeVSync_Create failed";
++      return false;
++    }
++    // lesson); surface setup success/failure explicitly.
++    fprintf(stderr, "[OHOS-VSYNC] OhosVsyncSource: setup OK\n");
++    return true;
++  }
++
++  virtual void EnableVsync() override {
++    MOZ_ASSERT(NS_IsMainThread());
++    MutexAutoLock lock(mVsyncEnabledLock);
++    if (mVsyncEnabled || mShutdown || !mVsync) {
++      return;
++    }
++    mVsyncEnabled = true;
++    // One-shot: arm the first frame; the callback re-arms itself.
++    mFnRequestFrame(mVsync, FrameCallback, this);
++  }
++
++  virtual void DisableVsync() override {
++    MOZ_ASSERT(NS_IsMainThread());
++    MutexAutoLock lock(mVsyncEnabledLock);
++    mVsyncEnabled = false;
++  }
++
++  virtual bool IsVsyncEnabled() override {
++    MutexAutoLock lock(mVsyncEnabledLock);
++    return mVsyncEnabled;
++  }
++
++  virtual void Shutdown() override {
++    MOZ_ASSERT(NS_IsMainThread());
++    {
++      MutexAutoLock lock(mVsyncEnabledLock);
++      mVsyncEnabled = false;
++      mShutdown = true;
++    }
++    if (mVsync) {
++      mFnDestroy(mVsync);
++      mVsync = nullptr;
++    }
++  }
++
++  virtual TimeDuration GetVsyncRate() override {
++    MutexAutoLock lock(mVsyncEnabledLock);
++    return mVsyncRate;
++  }
++
++ private:
++  // Runs on the system vsync thread.
++  static void FrameCallback(long long aTimestamp, void* aData) {
++    auto* self = static_cast<OhosVsyncSource*>(aData);
++    // One-shot proof-of-life: the system compositor is now driving frames.
++    static bool sFirstFrameLogged = false;
++    if (!sFirstFrameLogged) {
++      sFirstFrameLogged = true;
++      fprintf(stderr,
++              "[OHOS-VSYNC] first frame callback, timestamp=%lld\n",
++              aTimestamp);
++    }
++    if (!self->OnVsync()) {
++      return;  // disabled or shutdown — stop re-arming
++    }
++    // Re-arm for the next frame.
++    MutexAutoLock lock(self->mVsyncEnabledLock);
++    if (self->mVsyncEnabled && !self->mShutdown && self->mVsync) {
++      self->mFnRequestFrame(self->mVsync, FrameCallback, self);
++    }
++  }
++
++  // the original implementation only tracked the rate and re-armed the
++  // callback — the refresh driver never received a tick, so layout/
++  // paint/composite stalled: blank content area, menus never painted).
++  bool OnVsync() {
++    TimeStamp now = TimeStamp::Now();
++    {
++      MutexAutoLock lock(mVsyncEnabledLock);
++      if (!mVsyncEnabled || mShutdown) {
++        return false;
++      }
++      if (!mLastVsync.IsNull()) {
++        TimeDuration delta = now - mLastVsync;
++        if (delta > TimeDuration::FromMilliseconds(1) &&
++            delta < TimeDuration::FromMilliseconds(100)) {
++          // Smooth the measured rate (4-tap EMA).
++          mVsyncRate = TimeDuration::FromMilliseconds(
++              (mVsyncRate.ToMilliseconds() * 3 + delta.ToMilliseconds()) / 4);
++        }
++      }
++      mLastVsync = now;
++    }
++    // Notify Gecko outside our lock (mirrors SoftwareVsyncSource /
++    // GtkVsyncSource). NotifyVsync dispatches to the VsyncDispatcher and
++    // refresh drivers; it is called from this system vsync thread in the
++    // same way the software source calls it from its timer thread.
++    NotifyVsync(now, now);
++    return true;
++  }
++
++  Mutex mVsyncEnabledLock;
++  bool mVsyncEnabled MOZ_GUARDED_BY(mVsyncEnabledLock);
++  bool mShutdown MOZ_GUARDED_BY(mVsyncEnabledLock);
++  TimeDuration mVsyncRate MOZ_GUARDED_BY(mVsyncEnabledLock);
++  TimeStamp mLastVsync MOZ_GUARDED_BY(mVsyncEnabledLock);
++
++  OH_NativeVSync* mVsync;
++
++  using FnCreate = OH_NativeVSync* (*)(const char*, unsigned int);
++  using FnDestroy = void (*)(OH_NativeVSync*);
++  using FnRequestFrame = int (*)(OH_NativeVSync*,
++                                 OH_NativeVSync_FrameCallback, void*);
++  FnCreate mFnCreate = nullptr;
++  FnDestroy mFnDestroy = nullptr;
++  FnRequestFrame mFnRequestFrame = nullptr;
++};
++#endif  // __OHOS__
++
+ already_AddRefed<gfx::VsyncSource>
+ gfxPlatformGtk::CreateGlobalHardwareVsyncSource() {
+-#ifdef MOZ_X11
++#ifdef __OHOS__
++  // 60Hz software timer. Falls back to software if OH_NativeVSync is
++  // unavailable (older images, sandbox denial).
++  RefPtr<OhosVsyncSource> vsyncSource = new OhosVsyncSource();
++  if (!vsyncSource->Setup()) {
++    NS_WARNING("OHOS: OH_NativeVSync setup failed, falling back to software vsync.");
++    return GetSoftwareVsyncSource();
++  }
++  return vsyncSource.forget();
++#elif defined(MOZ_X11)
+   if (IsHeadless() || IsWaylandDisplay()) {
+     // On Wayland we can not create a global hardware based vsync source, thus
+     // use a software based one here. We create window specific ones later.
+--- a/gfx/webrender_bindings/RenderCompositorEGL.cpp
++++ b/gfx/webrender_bindings/RenderCompositorEGL.cpp
+@@ -14,6 +14,35 @@
+ #include "mozilla/layers/BuildConstants.h"
+ #include "mozilla/webrender/RenderThread.h"
+ #include "mozilla/widget/CompositorWidget.h"
++#ifdef __OHOS__
++#  include <cstdio>
++
++#  include "mozilla/Atomics.h"
++// as gdk_ohos_get_native_window in GtkCompositorWidget). The explicit
++// visibility("default") is required: libxul is built with
++// -fvisibility=hidden, so a bare extern "C" declaration yields a hidden
++// reference that lld refuses to leave for the dynamic linker.
++extern "C" int gdk_ohos_popup_alive(void)
++    __attribute__((visibility("default")));
++extern "C" int gdk_ohos_popup_alive_for(void* aGdkWindow)
++    __attribute__((visibility("default")));
++extern "C" int gdk_ohos_snapshot_push(void* aGdkWindow, const void* aRgba,
++                                      int aW, int aH)
++    __attribute__((visibility("default")));
++// after SET_BUFFER_GEOMETRY re-syncs the XComponent buffer on resize. The
++// EGL window surface is invalid from that instant, so the next presented
++// frame must be a full-damage one — otherwise it samples the uninitialised
++// buffer of the rebuilt surface (black band / black screen on resize).
++extern "C" void gdk_ohos_notify_buffer_resized(int aW, int aH)
++    __attribute__((visibility("default")));
++
++// XComponent buffer geometry changed (resize/maximize/restore). EndFrame
++// consumes it to force a full-damage frame: the EGL window surface has just
++// been (or is about to be) rebuilt, and a partial swap into it would sample
++// uninitialised memory — the black band seen on the right/bottom of the
++// window after a maximize with a menu open.
++static mozilla::Atomic<bool> sOhosBufferResized{false};
++#endif
+ 
+ #ifdef MOZ_WIDGET_GTK
+ #  include "mozilla/WidgetUtilsGtk.h"
+@@ -103,11 +132,75 @@
+ 
+ bool RenderCompositorEGL::BeginFrame() {
+   LOG("RenderCompositorEGL::BeginFrame()");
++#ifdef __OHOS__
++  // compositor is created, so the GTK show-event that drives Resume() on
++  // X11 never fires and mEGLSurface is never created — every BeginFrame
++  // would fail with "no EGLSurface" and WebRender falls back to SW-WR.
++  // Create the window surface lazily on the first frame instead (same
++  // sequence as the kIsLinux branch of Resume()).
++  if (kIsLinux && mEGLSurface == EGL_NO_SURFACE && mWidget) {
++    fprintf(stderr, "[OHOS-GL] BeginFrame: lazy CreateEGLSurface\n");
++    mEGLSurface = CreateEGLSurface();
++    if (mEGLSurface != EGL_NO_SURFACE) {
++      mOhosSurfacePending = false;
++      MakeCurrent();
++      const int interval = gfx::gfxVars::SwapIntervalEGL() ? 1 : 0;
++      gl::GLContextEGL::Cast(gl())->mEgl->fSwapInterval(interval);
++    } else {
++      fprintf(stderr, "[OHOS-GL] BeginFrame: lazy CreateEGLSurface FAILED\n");
++    }
++  }
++#endif
+   if (kIsLinux && mEGLSurface == EGL_NO_SURFACE) {
++    if (mOhosSurfacePending) {
++      // next frame triggered by gdk_window_invalidate_rect() after bind.
++      return false;
++    }
+     gfxCriticalNote
+         << "We don't have EGLSurface to draw into. Called too early?";
+     return false;
+   }
++#ifdef __OHOS__
++  // GDK backend grows the native window via SET_BUFFER_GEOMETRY, but this
++  // compositor's mEGLSurface stays bound to buffers of the OLD size —
++  // SetEGLNativeWindowSize is Wayland-only and OHOS had no surface-rebuild
++  // path at all. WebRender then kept presenting old-size frames into the
++  // top-left of the enlarged geometry (stale frame + black bands, cleared
++  // only by the next unrelated damage). Detect the mismatch every frame
++  // and rebuild the surface with the same sequence Resume() uses
++  // (DestroyEGLSurface -> CreateEGLSurface -> MakeCurrent -> SwapInterval).
++  if (kIsLinux && mEGLSurface != EGL_NO_SURFACE && mWidget) {
++    const auto& gle0 = gl::GLContextEGL::Cast(gl());
++    const auto& egl0 = gle0->mEgl;
++    EGLint sw = 0, sh = 0;
++    const bool backendResized = sOhosBufferResized.exchange(false);
++    /* 158's EglDisplay wraps the display handle internally — the 3-arg
++     * fQuerySurface convenience overload (GLLibraryEGL.h) supplies it. */
++    if (egl0->fQuerySurface(mEGLSurface, LOCAL_EGL_WIDTH, &sw) &&
++        egl0->fQuerySurface(mEGLSurface, LOCAL_EGL_HEIGHT, &sh)) {
++      const auto bufferSize = GetBufferSize();
++      /* Consume the flag: it is set whenever the backend re-synced the
++       * buffer geometry, and its only remaining job is to make sure the
++       * notification is drained before the surface check below decides
++       * whether a rebuild is needed. */
++      (void)backendResized;
++      if (sw > 0 && sh > 0 &&
++          (sw != bufferSize.width || sh != bufferSize.height)) {
++        DestroyEGLSurface();
++        mEGLSurface = CreateEGLSurface();
++        mOhosForceFullRender = true;
++        if (mEGLSurface != EGL_NO_SURFACE) {
++          MakeCurrent();
++          const int interval = gfx::gfxVars::SwapIntervalEGL() ? 1 : 0;
++          egl0->fSwapInterval(interval);
++        } else {
++          fprintf(stderr,
++                  "[OHOS-GL] BeginFrame: surface rebuild FAILED\n");
++        }
++      }
++    }
++  }
++#endif
+ #ifdef MOZ_WAYLAND
+   if (auto* gtkWidget = mWidget->AsGTK()) {
+     gtkWidget->SetEGLNativeWindowSize(GetBufferSize());
+@@ -182,6 +275,144 @@
+     lock = gtkWidget->LockSurface();
+   }
+ #endif
++#ifdef __OHOS__
++  // XComponent buffer stream belongs to the GDK CPU overlay pass, which
++  // composites the popup over the main frame. Swapping here would
++  // overwrite the popup (it flashed for a frame and vanished). Suspend
++  // WebRender presentation and instead push the freshly composited frame
++  // to GDK as a snapshot — it becomes the overlay's base layer, because
++  // the toplevel's cairo backing store is EMPTY in GPU mode (the black
++  // background behind popups). Readback is throttled (~10 Hz; the first
++  // frame after popup open pushes immediately) and converted from GL
++  // bottom-up RGBA to top-down cairo-ARGB32 (row flip + R/B pre-swap) so
++  // GDK can wrap the bytes directly. Presentation resumes with one full
++  // damage pass when the popup closes (the overlay's FlushBuffer calls
++  // recycled this surface's queue while we were suspended).
++  // (member fields) — the main window and sub-windows have independent
++  // renderers and buffer sizes; sharing function-local statics made one
++  // window's snapshot/resize state corrupt the other's.
++  void* ohosGdkWindow = nullptr;
++#ifdef MOZ_WIDGET_GTK
++  if (auto* gtkWidget = mWidget->AsGTK()) {
++    ohosGdkWindow = gtkWidget->GetGdkWindow();
++  }
++#endif
++  auto pushSnapshot = [&](bool aSkipIfResized = true) {
++    const auto bufferSize = GetBufferSize();
++    if (bufferSize.width <= 0 || bufferSize.height <= 0) {
++      return;
++    }
++    const bool resized = bufferSize.width != mOhosSnapW ||
++                         bufferSize.height != mOhosSnapH;
++    if (aSkipIfResized && resized && mOhosSnapW > 0 &&
++        (mOhosDeferW != bufferSize.width ||
++         mOhosDeferH != bufferSize.height)) {
++      mOhosDeferW = bufferSize.width;
++      mOhosDeferH = bufferSize.height;
++      return;
++    }
++    mOhosDeferW = 0;
++    mOhosDeferH = 0;
++    mOhosSnapW = bufferSize.width;
++    mOhosSnapH = bufferSize.height;
++    const size_t byteCount =
++        size_t(bufferSize.width) * size_t(bufferSize.height) * 4;
++    auto pixels = MakeUnique<uint8_t[]>(byteCount);
++    gl()->fBindFramebuffer(LOCAL_GL_FRAMEBUFFER, 0);
++    gl()->fReadPixels(0, 0, bufferSize.width, bufferSize.height,
++                      LOCAL_GL_RGBA, LOCAL_GL_UNSIGNED_BYTE, pixels.get());
++    // Sanity check: a fully-zero alpha plane means the readback produced
++    // nothing usable — skip the push so GDK falls back to its gray clear
++    // instead of painting a black base layer.
++    bool anyInk = false;
++    for (size_t i = 3; i < byteCount; i += 4 * 997) {
++      if (pixels[i] != 0) {
++        anyInk = true;
++        break;
++      }
++    }
++    if (!anyInk) {
++      return;
++    }
++    auto out = MakeUnique<uint8_t[]>(byteCount);
++    const int w = bufferSize.width;
++    const int h = bufferSize.height;
++    for (int y = 0; y < h; y++) {
++      const uint8_t* src =
++          pixels.get() + size_t(h - 1 - y) * size_t(w) * 4;  // flip
++      uint8_t* dst = out.get() + size_t(y) * size_t(w) * 4;
++      for (int x = 0; x < w; x++) {
++        // GL_RGBA -> cairo ARGB32 memory layout (BGRA, premultiplied)
++        dst[x * 4 + 0] = src[x * 4 + 2];
++        dst[x * 4 + 1] = src[x * 4 + 1];
++        dst[x * 4 + 2] = src[x * 4 + 0];
++        dst[x * 4 + 3] = src[x * 4 + 3];
++      }
++    }
++    gdk_ohos_snapshot_push(ohosGdkWindow, out.get(), w, h);
++  };
++  mOhosRollingFrames++;
++  if (gdk_ohos_popup_alive_for(ohosGdkWindow)) {
++    // snapshot IMMEDIATELY, not on the ~6-frame cadence. GDK's overlay
++    // only keeps painting what the snapshot covers; after the window grew
++    // (e.g. maximize with the menu open) the retained old-size snapshot
++    // left the newly exposed band unpainted for ~600ms while the drawn
++    // chrome (already the new size) was visible around it — the reported
++    // black band on the right/bottom of the window.
++    const auto popupFrameSize = GetBufferSize();
++    const bool sizeChanged = popupFrameSize.width != mOhosLastSnapW ||
++                             popupFrameSize.height != mOhosLastSnapH;
++    mOhosLastSnapW = popupFrameSize.width;
++    mOhosLastSnapH = popupFrameSize.height;
++    // First suspended frame pushes immediately, then ~every 6th frame
++    // (~10 Hz at 60 Hz vsync) so the base image tracks page animation.
++    // rendered pixels, so the push is deferred to the frame after the
++    // renderer has actually drawn into it (see aSkipIfResized).
++    // yet; retry on every following frame until a real render lands, so the
++    // base image reaches the new size instead of staying at the old one.
++    const bool pendingResize = mOhosDeferW != 0;
++    if (sizeChanged || mOhosSuspendedFrames % 6 == 0 || pendingResize) {
++      pushSnapshot(true);
++    }
++    mOhosSuspendedFrames++;
++    mOhosWasSuspended = true;
++    return frameId;  // suspend eglSwapBuffers while the popup owns the stream
++  }
++  // Rolling refresh (~1 Hz at 60 Hz): keep the shared snapshot fresh so a
++  // popup opening on a STATIC page (no WR frame runs while it is up) still
++  // finds a real base image instead of falling back to the gray clear.
++  if (mOhosRollingFrames % 60 == 0) {
++    pushSnapshot();
++  }
++  if (mOhosWasSuspended) {
++    // Popup just closed: our EGL surface's buffers were recycled by the
++    // overlay's FlushBuffer calls while suspended, so the next swap must
++    // carry the whole frame, not just the dirty region.
++    const auto bufferSize = GetBufferSize();
++    gfx::IntRegion full(gfx::IntRect(0, 0, bufferSize.width,
++                                     bufferSize.height));
++    gl()->SetDamage(full);
++    mOhosWasSuspended = false;
++    mOhosSuspendedFrames = 0;
++  }
++  // open) resized the EGL surface, so every swap buffer of the new surface
++  // is undefined — the first swapped frame would show black bands in the
++  // growth band. Force one full-damage swap whenever the buffer size
++  // changed since the last present, whatever the popup state was.
++  {
++    const auto presentSize = GetBufferSize();
++    if (presentSize.width != mOhosLastPresentW ||
++        presentSize.height != mOhosLastPresentH) {
++      mOhosLastPresentW = presentSize.width;
++      mOhosLastPresentH = presentSize.height;
++      if (presentSize.width > 0 && presentSize.height > 0) {
++        gfx::IntRegion fullOfSize(
++            gfx::IntRect(0, 0, presentSize.width, presentSize.height));
++        gl()->SetDamage(fullOfSize);
++      }
++    }
++  }
++#endif
+   gl()->SwapBuffers();
+   return frameId;
+ }
+@@ -230,7 +461,30 @@
+ 
+     gl::GLContextEGL::Cast(gl())->SetEGLSurfaceOverride(mEGLSurface);
+   } else if (kIsLinux) {
+-#ifdef MOZ_X11
++#ifdef __OHOS__
++    // surface here, same sequence as the X11 branch (146's
++    // ResumeCompositorImpl() reached this via RenderThread::Resume()).
++    DestroyEGLSurface();
++    mEGLSurface = CreateEGLSurface();
++    if (mEGLSurface != EGL_NO_SURFACE) {
++      mOhosSurfacePending = false;
++      // We have a new EGL surface. MakeCurrent() must be set before
++      // eglSwapInterval, same as the X11/Wayland paths.
++      const auto& gle = gl::GLContextEGL::Cast(gl());
++      const auto& egl = gle->mEgl;
++      MakeCurrent();
++
++      const int interval = gfx::gfxVars::SwapIntervalEGL() ? 1 : 0;
++      egl->fSwapInterval(interval);
++    } else {
++      // yet. Defer creation to BeginFrame() instead of raising NEW_SURFACE,
++      // which would disable GPU compositing for the whole process.
++      fprintf(stderr,
++              "[OHOS-GL] Resume: native window not ready, deferring EGL "
++              "surface creation to BeginFrame\n");
++      mOhosSurfacePending = true;
++    }
++#elif defined(MOZ_X11)
+     if (widget::GdkIsX11Display()) {
+       DestroyEGLSurface();
+       mEGLSurface = CreateEGLSurface();
+@@ -255,7 +509,15 @@
+   return true;
+ }
+ 
+-bool RenderCompositorEGL::IsPaused() { return mEGLSurface == EGL_NO_SURFACE; }
++bool RenderCompositorEGL::IsPaused() {
++#ifdef __OHOS__
++  // renderer active so UpdateAndRender() reaches BeginFrame() and retries.
++  if (mOhosSurfacePending) {
++    return false;
++  }
++#endif
++  return mEGLSurface == EGL_NO_SURFACE;
++}
+ 
+ bool RenderCompositorEGL::MakeCurrent() {
+   const auto& gle = gl::GLContextEGL::Cast(gl());
+@@ -316,11 +578,27 @@
+   return mWidget->GetClientSize();
+ }
+ 
++#ifdef __OHOS__
++extern "C" void gdk_ohos_notify_buffer_resized(int aW, int aH) {
++  if (aW > 0 && aH > 0) {
++    sOhosBufferResized = true;
++  }
++}
++#endif
++
+ bool RenderCompositorEGL::UsePartialPresent() {
+   return gfx::gfxVars::WebRenderMaxPartialPresentRects() > 0;
+ }
+ 
+-bool RenderCompositorEGL::RequestFullRender() { return false; }
++bool RenderCompositorEGL::RequestFullRender() {
++#ifdef __OHOS__
++  const bool full = mOhosForceFullRender;
++  mOhosForceFullRender = false;
++  return full;
++#else
++  return false;
++#endif
++}
+ 
+ uint32_t RenderCompositorEGL::GetMaxPartialPresentRects() {
+   return gfx::gfxVars::WebRenderMaxPartialPresentRects();
+--- a/gfx/webrender_bindings/RenderCompositorEGL.h
++++ b/gfx/webrender_bindings/RenderCompositorEGL.h
+@@ -65,6 +65,28 @@
+   // instance, before raising a WebRenderError on subsequent occurences.
+   bool mHandlingNewSurfaceError = false;
+ 
++#ifdef __OHOS__
++  // window surface to be rebuilt (all its buffers are undefined), consumed
++  // by RequestFullRender() so the frame is completely redrawn instead of
++  // only over the damage region — otherwise the rebuilt surface keeps
++  // whatever the new buffers held (black) in the untouched area.
++  bool mOhosForceFullRender = false;
++  // because the secondary toplevel's ArkTS surface was not bound yet. Keeps
++  // the renderer active (not paused) so BeginFrame() retries lazily instead
++  // of triggering a global NEW_SURFACE software fallback.
++  bool mOhosSurfacePending = false;
++  // compositor (one per Gecko toplevel). Function-static locals were shared
++  // by the main window and every sub-window renderer, so their differing
++  // buffer sizes and frame cadences corrupted each other's state.
++  bool mOhosWasSuspended = false;
++  uint32_t mOhosSuspendedFrames = 0;
++  uint32_t mOhosRollingFrames = 0;
++  int mOhosSnapW = 0, mOhosSnapH = 0;
++  int mOhosDeferW = 0, mOhosDeferH = 0;
++  int mOhosLastSnapW = 0, mOhosLastSnapH = 0;
++  int mOhosLastPresentW = 0, mOhosLastPresentH = 0;
++#endif
++
+   // FileDescriptor of release fence.
+   // Release fence is a fence that is used for waiting until usage/composite of
+   // AHardwareBuffer is ended. The fence is delivered to client side via
+--- a/gfx/webrender_bindings/WebRenderAPI.h
++++ b/gfx/webrender_bindings/WebRenderAPI.h
+@@ -832,8 +832,10 @@
+   }
+ 
+   Maybe<wr::WrClipChainId> CurrentClipChainIdIfNotRoot() const {
++    // (WebRenderTypes.h), so the raw clip_chain value no longer converts
++    // implicitly.
+     return mCurrentSpaceAndClipChain.clip_chain != wr::ROOT_CLIP_CHAIN
+-               ? Some(mCurrentSpaceAndClipChain.clip_chain)
++               ? Some(wr::WrClipChainId{mCurrentSpaceAndClipChain.clip_chain})
+                : Nothing();
+   }
+ 
+--- a/gfx/wr/webrender/src/texture_cache.rs
++++ b/gfx/wr/webrender/src/texture_cache.rs
+@@ -275,7 +275,12 @@
+ impl BudgetType {
+     const COUNT: usize = 7;
+ 
+-    const VALUES: [BudgetType; BudgetType::COUNT] = [
++    // OpenHarmony port: cbindgen 0.29.x emits the associated-const array
++    // length `[BudgetType; BudgetType::COUNT]` as a bare `COUNT` in the
++    // generated C++ header, which fails to compile on any toolchain
++    // (BudgetType_COUNT is declared, COUNT is not). Use the literal length
++    // so the generated header is valid; COUNT stays for other uses.
++    const VALUES: [BudgetType; 7] = [
+         BudgetType::SharedColor8Linear,
+         BudgetType::SharedColor8Nearest,
+         BudgetType::SharedColor8Glyphs,
+--- a/gfx/2d/DrawTargetSkia.cpp
++++ b/gfx/2d/DrawTargetSkia.cpp
+@@ -2258,8 +2258,10 @@
+ 
+   // The layer may change the transform, so save the concatenated mask transform
+   // here.
+-  mPushedLayers.emplace_back(aMask, aMaskTransform * mTransform, aCompositionOp,
+-                             GetPermitSubpixelAA());
++  // (P0960) needs clang 16; brace form works everywhere.
++  mPushedLayers.emplace_back(
++      PushedLayer{aMask, aMaskTransform * mTransform, aCompositionOp,
++                  GetPermitSubpixelAA()});
+ 
+   SkCanvas::SaveLayerRec saveRec(
+       aBounds.IsEmpty() ? nullptr : &bounds, &paint, nullptr,
+--- a/gfx/2d/FilterNodeSoftware.cpp
++++ b/gfx/2d/FilterNodeSoftware.cpp
+@@ -896,8 +896,9 @@
+ void FilterNodeSoftware::Invalidate() {
+   mCachedOutput = nullptr;
+   mCachedRect = IntRect();
+-  std::ranges::for_each(
+-      mInvalidationListeners,
++  // std::ranges::for_each; use the iterator-based std::for_each.
++  std::for_each(
++      mInvalidationListeners.begin(), mInvalidationListeners.end(),
+       [&](FilterInvalidationListener* i) { i->FilterInvalidated(this); });
+ }
+ 
+@@ -908,11 +909,13 @@
+       mInvalidationListeners.empty(),
+       "All invalidation listeners should have unsubscribed themselves by now!");
+ 
+-  std::ranges::for_each(mInputFilters, [&](RefPtr<FilterNodeSoftware>& i) {
+-    if (i) {
+-      i->RemoveInvalidationListener(this);
+-    }
+-  });
++  // Invalidate() — OHOS clang-15 libc++ lacks std::ranges::for_each.
++  std::for_each(mInputFilters.begin(), mInputFilters.end(),
++                [&](RefPtr<FilterNodeSoftware>& i) {
++                  if (i) {
++                    i->RemoveInvalidationListener(this);
++                  }
++                });
+ }
+ 
+ void FilterNodeSoftware::SetInput(uint32_t aIndex, FilterNode* aFilter) {
+--- a/gfx/layers/apz/src/AsyncPanZoomController.cpp
++++ b/gfx/layers/apz/src/AsyncPanZoomController.cpp
+@@ -598,7 +598,10 @@
+     CompositorScrollUpdate::Metrics newMetrics =
+         mApzc->GetCurrentMetricsForCompositorScrollUpdate(mProofOfApzcLock);
+     if (newMetrics != mPreviousMetrics) {
+-      mApzc->mUpdatesSinceLastSample.EmplaceBack(newMetrics, mSource);
++      // parenthesized placement-new, which fails for aggregates on clang 15
++      // (P0960). Brace-initialize the aggregate explicitly.
++      mApzc->mUpdatesSinceLastSample.EmplaceBack(
++          CompositorScrollUpdate{newMetrics, mSource});
+     }
+   }
+ 
+--- a/gfx/layers/client/TextureClient.cpp
++++ b/gfx/layers/client/TextureClient.cpp
+@@ -46,7 +46,11 @@
+ #  include "mozilla/layers/TextureD3D11.h"
+ #endif
+ #ifdef MOZ_WIDGET_GTK
+-#  include <gtk/gtkx.h>
++// OpenHarmony port: gtkx.h pulls in X11 headers (X11/Xlib.h) which do not
++// exist in the OHOS sysroot; no gtkx symbols are used in this file.
++#  ifdef MOZ_X11
++#    include <gtk/gtkx.h>
++#  endif
+ 
+ #  include "gfxPlatformGtk.h"
+ #endif
+--- a/gfx/skia/skia/src/pdf/SkPDFTag.cpp
++++ b/gfx/skia/skia/src/pdf/SkPDFTag.cpp
+@@ -143,7 +143,9 @@
+                 return;
+             }
+             if (this->empty()) {
+-                fData.emplace(ci, ci);
++                // a parenthesized placement-new, which fails for aggregates on
++                // clang 15 (P0960).
++                fData.emplace(Data{ci, ci});
+                 return;
+             }
+             if (ci < fData->fFirst) {
+@@ -489,7 +491,10 @@
+         }
+         if (childSpans.size() > 1) {
+             std::optional<ContentIndex> minFirstAfter;
+-            for (auto&& childSpan : std::views::reverse(childSpans)) {
++            // lacks std::views::reverse; use reverse iterators.
++            for (auto it = childSpans.rbegin(); it != childSpans.rend(); ++it) {
++                // auto& (not const auto&): accumulate() is a non-const member.
++                auto& childSpan = *it;
+                 if (childSpan.fContentSpan.empty()) {
+                     // Let empty child spans remain empty
+                     continue;

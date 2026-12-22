@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Firefox for OpenHarmony <noreply@example.com>
+Date: Mon, 1 Jan 2026 00:00:00 +0000
+Subject: [PATCH] pango: OpenHarmony cross-build adjustments
+
+Cross-compilation adjustments required to build this library
+for OpenHarmony (aarch64-linux-ohos / x86_64-linux-ohos).
+
+---
+diff --git a/pango/meson.build b/pango/meson.build
+--- a/pango/meson.build
++++ b/pango/meson.build
+@@ -430,7 +430,9 @@
+   ]
+ 
+   if cairo_found_type == 'internal'
+-    cairo_features = subproject('cairo').get_variable('built_features')
++    # OHOS 交叉编译：禁用 subproject('cairo') 拉取（强制走 pkg-config 探测的 cairo）
++    # cairo_features = subproject('cairo').get_variable('built_features')
++    cairo_features = {}
+   endif
+ 
+   foreach b: cairo_font_backends
+
+-- 
+2.39.0

@@ -1,0 +1,12 @@
+# Firefox 158.0b5 — OpenHarmony platform patches
+#
+# Applied in this order by scripts/build-firefox.sh with `patch -p1`.
+# Paths are relative to the Firefox source root (the directory holding mach).
+
+0001-build-system-ohos-target.patch
+0002-security-sandbox-chromium.patch
+0003-widget-gtk-ohos-backend.patch
+0004-gfx-egl-compositor.patch
+0005-audio-ohaudio-backend.patch
+0006-xre-uriloader-docshell.patch
+0007-browser-ui-ohos.patch

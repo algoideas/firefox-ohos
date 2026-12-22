@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Firefox for OpenHarmony <dev@firefox-ohos.invalid>
+Date: Thu, 1 Jan 2026 00:00:00 +0000
+Subject: [PATCH] gdk-pixbuf: link the libintl stubs into the main library
+
+glib's bundled proxy-libintl provides the g_libintl_* stubs, but glib
+compiles them with hidden visibility, so they never reach the exported
+symbol table of libglib-2.0.so.  gdk-pixbuf calls g_libintl_bindtextdomain
+from its init code and would otherwise carry an unresolved reference at
+link time.  Link the static stub library into libgdk-pixbuf-2.0.so.
+
+---
+ 1 files changed, 18 insertions(+), 1 deletions(-)
+
+diff --git a/gdk-pixbuf/gdk-pixbuf/meson.build b/gdk-pixbuf/gdk-pixbuf/meson.build
+--- a/gdk-pixbuf/gdk-pixbuf/meson.build
++++ b/gdk-pixbuf/gdk-pixbuf/meson.build
+@@ -260,6 +260,22 @@
+ endif
+ 
+ # The main gdk-pixbuf shared library
++# OHOS cross-build: glib's proxy-libintl stub defines g_libintl_bindtextdomain
++# & friends but glib compiles them with -fvisibility=hidden, so the symbols
++# are absorbed into libglib-2.0.so invisibly and never exported. gdk-pixbuf's
++# util.c calls g_libintl_bindtextdomain during init, leaving an unresolved
++# reference at link time. Force the proxy-libintl static lib onto the main
++# library so its g_libintl_* stubs are pulled into libgdk_pixbuf-2.0.so.
++libintl_a = cc.find_library('intl',
++  dirs: [get_option('prefix') / get_option('libdir')],
++  static: true,
++  required: false)
++if libintl_a.found()
++  extra_gdk_pixbuf_deps = [libintl_a]
++else
++  extra_gdk_pixbuf_deps = []
++endif
++
+ gdkpixbuf = library('gdk_pixbuf-2.0',
+                     sources: [
+                       gdkpixbuf_sources,
+@@ -270,7 +286,7 @@
+                     ],
+                     soversion: soversion,
+                     version: libversion,
+-		    darwin_versions: darwin_versions,
++                    darwin_versions: darwin_versions,
+                     c_args: common_cflags + gdk_pixbuf_cflags + included_loaders_cflags,
+                     link_args: common_ldflags,
+                     include_directories: [
+@@ -280,6 +296,7 @@
+                     dependencies: [
+                       gdk_pixbuf_deps,
+                       included_loaders_deps,
++                      extra_gdk_pixbuf_deps,
+                     ],
+                     install: true)
+ 
+
+-- 
+2.39.0

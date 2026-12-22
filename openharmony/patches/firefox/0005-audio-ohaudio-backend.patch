@@ -1,0 +1,507 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Firefox for OpenHarmony <dev@firefox-ohos.invalid>
+Date: Thu, 1 Jan 2026 00:00:00 +0000
+Subject: [PATCH] media/libcubeb: OHAudio playback backend
+
+---
+ 3 file(s) changed, 464 insertion(s)(+), 0 deletion(s)(-)
+
+--- a/media/libcubeb/src/moz.build
++++ b/media/libcubeb/src/moz.build
+@@ -100,6 +100,14 @@
+     SOURCES += ['cubeb_opensl.cpp']
+     DEFINES['USE_OPENSL'] = True
+ 
++if CONFIG['MOZ_OHAUDIO']:
++    SOURCES += ['cubeb_ohaudio.cpp']
++    DEFINES['USE_OHAUDIO'] = True
++    # libohaudio.so 由 OpenHarmony sysroot 直接链接。
++    # 注意: OS_LIBS 追加到最终链接命令的对象之后; LDFLAGS 排在对象前,
++    # --as-needed 下会被丢弃导致 OH_AudioRenderer_* 未定义。
++    OS_LIBS += ['ohaudio']
++
+ FINAL_LIBRARY = 'xul'
+ 
+ if CONFIG['MOZ_ALSA']:
+--- a/media/libcubeb/src/cubeb.c
++++ b/media/libcubeb/src/cubeb.c
+@@ -88,6 +88,10 @@
+ int
+ kai_init(cubeb ** context, char const * context_name);
+ #endif
++#if defined(USE_OHAUDIO)
++int
++ohaudio_init(cubeb ** context, char const * context_name);
++#endif
+ 
+ static int
+ validate_stream_params(cubeb_stream_params * input_stream_params,
+@@ -215,6 +219,10 @@
+ #if defined(USE_KAI)
+       init_oneshot = kai_init;
+ #endif
++#if defined(USE_OHAUDIO)
++    } else if (!strcmp(backend_name, "ohaudio")) {
++      init_oneshot = ohaudio_init;
++#endif
+     } else {
+       /* Already set */
+     }
+@@ -265,6 +273,9 @@
+ #if defined(USE_OPENSL)
+       opensl_init,
+ #endif
++#if defined(USE_OHAUDIO)
++      ohaudio_init,
++#endif
+ #if defined(USE_AUDIOTRACK)
+       audiotrack_init,
+ #endif
+--- /dev/null
++++ b/media/libcubeb/src/cubeb_ohaudio.cpp
+@@ -0,0 +1,445 @@
++/* Copyright © 2026 OpenHarmony Firefox Port
++ *
++ * This program is made available under an ISC-style license. See the
++ * accompanying file LICENSE for details.
++ */
++#include "cubeb-internal.h"
++#include "cubeb/cubeb.h"
++#include "cubeb_log.h"
++#include "cubeb_resampler.h"
++/* cubeb is compiled with -fvisibility=hidden; the OHAudio NDK headers
++ * declare the API without explicit visibility, so every OH_AudioRenderer_*/
++/* OH_AudioStreamBuilder_* reference became "hidden" and ld.lld refused to */
++/* bind them to libohaudio.so's default-visibility exports. */
++#pragma GCC visibility push(default)
++#include <ohaudio/native_audiorenderer.h>
++#include <ohaudio/native_audiocapturer.h>
++#include <ohaudio/native_audiostreambuilder.h>
++#include <ohaudio/native_audiostream_base.h>
++#pragma GCC visibility pop
++#include <atomic>
++#include <cassert>
++#include <cstdint>
++#include <cstring>
++#include <memory>
++#include <mutex>
++#include <vector>
++
++using namespace std;
++
++// OHAudio cubeb backend - OpenHarmony OHAudioRenderer 实现.
++// 参照 cubeb_aaudio.cpp 结构,用 OHAudio API:
++//   - OH_AudioStreamBuilder_Create/Destroy + Set* + GenerateRenderer
++//   - OH_AudioRenderer_Start/Pause/Stop/Release
++//   - OH_AudioRenderer_GetFramesWritten (position)
++//   - OH_AudioRenderer_SetVolume
++// 回调通过 OH_AudioRenderer_Callbacks_Struct (OnWriteData/OnStreamEvent/OnError).
++
++namespace {
++
++enum class stream_state { INIT, STARTED, STOPPING, STOPPED, DRAINING, ERRORED };
++
++// cubeb_stream 的 OHAudio 上下文.
++struct cubeb_ohaudio_stream {
++  cubeb * context{};
++  void * user_ptr{};
++
++  std::atomic<bool> in_use{false};
++  std::atomic<stream_state> state{stream_state::INIT};
++  std::atomic<bool> in_data_callback{false};
++
++  OH_AudioRenderer * renderer{};
++  cubeb_data_callback data_callback{};
++  cubeb_state_callback state_callback{};
++  cubeb_resampler * resampler{};
++
++  std::mutex mutex;
++
++  unique_ptr<cubeb_stream_params> output_stream_params;
++  uint32_t sample_rate{};
++  cubeb_sample_format out_format{};
++  unsigned out_channels{};
++  unsigned out_frame_size{};
++  std::atomic<float> volume{1.f};
++
++  cubeb_stream * as_cubeb_stream() const {
++    return reinterpret_cast<cubeb_stream *>(
++        const_cast<cubeb_ohaudio_stream *>(this));
++  }
++};
++
++struct cubeb_ohaudio {
++  struct cubeb_ops const * ops{};
++};
++
++inline cubeb_ohaudio_stream *
++stream_in(cubeb_stream * stm) {
++  return reinterpret_cast<cubeb_ohaudio_stream *>(stm);
++}
++
++// OHAudio 回调: 写数据 - OHAudio 用 OH_AudioRenderer_OnWriteDataCallback
++// 拉取数据填充 buffer,转发到 cubeb 的 data_callback.
++int32_t
++ohaudio_on_write_data(OH_AudioRenderer * renderer, void * userData,
++                      void * buffer, int32_t length) {
++  cubeb_ohaudio_stream * stm = static_cast<cubeb_ohaudio_stream *>(userData);
++  if (!stm || !stm->data_callback) {
++    return 0;  // AUDIOSTREAM_SUCCESS
++  }
++  stm->in_data_callback.store(true);
++  long frames = stm->data_callback(stm->as_cubeb_stream(), stm->user_ptr, nullptr,
++                                   static_cast<uint8_t *>(buffer),
++                                   length / stm->out_frame_size);
++  stm->in_data_callback.store(false);
++  if (frames <= 0) {
++    return 1;  // 结束流
++  }
++  return 0;
++}
++
++int32_t
++ohaudio_on_stream_event(OH_AudioRenderer * renderer, void * userData,
++                        OH_AudioStream_Event event) {
++  cubeb_ohaudio_stream * stm = static_cast<cubeb_ohaudio_stream *>(userData);
++  if (!stm || !stm->state_callback) {
++    return 0;
++  }
++  // 仅转发 INTERRUPT/UNKNOWN 事件给上层
++  stm->state_callback(stm->as_cubeb_stream(), stm->user_ptr, CUBEB_STATE_ERROR);
++  return 0;
++}
++
++int32_t
++ohaudio_on_error(OH_AudioRenderer * renderer, void * userData,
++                 OH_AudioStream_Result error) {
++  cubeb_ohaudio_stream * stm = static_cast<cubeb_ohaudio_stream *>(userData);
++  if (!stm || !stm->state_callback) {
++    return 0;
++  }
++  stm->state.store(stream_state::ERRORED);
++  stm->state_callback(stm->as_cubeb_stream(), stm->user_ptr, CUBEB_STATE_ERROR);
++  return 0;
++}
++
++int32_t
++ohaudio_on_interrupt(OH_AudioRenderer * renderer, void * userData,
++                     OH_AudioInterrupt_ForceType type,
++                     OH_AudioInterrupt_Hint hint) {
++  // 中断事件由 on_stream_event 处理,这里空实现
++  return 0;
++}
++
++}  // namespace
++
++// ===================== cubeb_ops 实现 =====================
++
++// OpenHarmony port: defined at the bottom of this file; cubeb_init()
++// dereferences (*context)->ops right after a successful init (the OK()
++// assert), so leaving ops null here caused a SIGSEGV in cubeb_init the
++// first time a page created an audio context (e.g. loading baidu.com).
++extern "C" const struct cubeb_ops ohaudio_ops;
++
++extern "C" int
++ohaudio_init(cubeb ** context, char const * /*context_name*/) {
++  auto * ctx = new cubeb_ohaudio{};
++  ctx->ops = &ohaudio_ops;
++  *context = reinterpret_cast<cubeb *>(ctx);
++  return CUBEB_OK;
++}
++
++static char const *
++ohaudio_get_backend_id(cubeb * /*context*/) {
++  return "ohaudio";
++}
++
++static int
++ohaudio_get_max_channel_count(cubeb * /*context*/, uint32_t * max_channels) {
++  return CUBEB_OK;
++}
++
++static int
++ohaudio_get_min_latency(cubeb * /*context*/, cubeb_stream_params /*params*/,
++                          uint32_t * latency_ms) {
++  *latency_ms = 50;  // OHAudio 默认 LATENCY_MODE_NORMAL 约 50ms
++  return CUBEB_OK;
++}
++
++static int
++ohaudio_get_preferred_sample_rate(cubeb * /*context*/, uint32_t * rate) {
++  *rate = 44100;  // OHAudio 常用采样率
++  return CUBEB_OK;
++}
++
++static int
++ohaudio_get_supported_input_processing_params(
++    cubeb * /*context*/, cubeb_input_processing_params * params) {
++  *params = CUBEB_INPUT_PROCESSING_PARAM_NONE;
++  return CUBEB_ERROR;
++}
++
++static void
++ohaudio_destroy(cubeb * context) {
++  delete reinterpret_cast<cubeb_ohaudio *>(context);
++}
++
++static int
++ohaudio_stream_init(cubeb * context, cubeb_stream ** stream,
++                    char const * /*stream_name*/,
++                    cubeb_devid /*input_device*/,
++                    cubeb_stream_params * /*input_stream_params*/,
++                    cubeb_devid /*output_device*/,
++                    cubeb_stream_params * output_stream_params,
++                    unsigned int /*latency*/,
++                    cubeb_data_callback data_callback,
++                    cubeb_state_callback state_callback,
++                    void * user_ptr) {
++  if (!output_stream_params) {
++    return CUBEB_ERROR;
++  }
++
++  fprintf(stderr,
++          "[FFX-OHAUDIO] stream_init rate=%u ch=%u fmt=%d\n",
++          output_stream_params->rate, output_stream_params->channels,
++          (int)output_stream_params->format);
++
++  auto * stm = new cubeb_ohaudio_stream{};
++  // cubeb.c dereferences stream->context (e.g. cubeb_stream_set_volume
++  // at cubeb.c:492); leaving it null caused a SIGSEGV the first time
++  stm->context = context;
++  stm->data_callback = data_callback;
++  stm->state_callback = state_callback;
++  stm->user_ptr = user_ptr;
++  stm->output_stream_params =
++      make_unique<cubeb_stream_params>(*output_stream_params);
++  stm->sample_rate = output_stream_params->rate;
++  stm->out_format = output_stream_params->format;
++  stm->out_channels = output_stream_params->channels;
++  switch (output_stream_params->format) {
++    case CUBEB_SAMPLE_S16LE:
++    case CUBEB_SAMPLE_S16BE:
++      stm->out_frame_size = 2 * output_stream_params->channels;
++      break;
++    case CUBEB_SAMPLE_FLOAT32LE:
++    case CUBEB_SAMPLE_FLOAT32BE:
++      stm->out_frame_size = 4 * output_stream_params->channels;
++      break;
++    default:
++      stm->out_frame_size = 2 * output_stream_params->channels;
++      break;
++  }
++
++  // 1. 创建 OH_AudioStreamBuilder
++  OH_AudioStreamBuilder * builder = nullptr;
++  OH_AudioStream_Result cr = OH_AudioStreamBuilder_Create(&builder, AUDIOSTREAM_TYPE_RENDERER);
++  if (cr != AUDIOSTREAM_SUCCESS) {
++    fprintf(stderr, "[FFX-OHAUDIO] Builder_Create failed result=%d\n", (int)cr);
++    delete stm;
++    return CUBEB_ERROR;
++  }
++
++  // 2. 设置流参数
++  OH_AudioStreamBuilder_SetSamplingRate(builder, output_stream_params->rate);
++  OH_AudioStreamBuilder_SetChannelCount(builder,
++                                         output_stream_params->channels);
++  // cubeb 的 S16/F32 映射到 OHAudio
++  OH_AudioStream_SampleFormat oh_fmt = AUDIOSTREAM_SAMPLE_U8;
++  switch (output_stream_params->format) {
++    case CUBEB_SAMPLE_S16LE:
++    case CUBEB_SAMPLE_S16BE:
++      oh_fmt = AUDIOSTREAM_SAMPLE_S16LE;
++      break;
++    case CUBEB_SAMPLE_FLOAT32LE:
++    case CUBEB_SAMPLE_FLOAT32BE:
++      oh_fmt = AUDIOSTREAM_SAMPLE_F32LE;
++      break;
++    default:
++      oh_fmt = AUDIOSTREAM_SAMPLE_S16LE;
++      break;
++  }
++  OH_AudioStreamBuilder_SetSampleFormat(builder, oh_fmt);
++  OH_AudioStreamBuilder_SetLatencyMode(builder,
++                                        AUDIOSTREAM_LATENCY_MODE_NORMAL);
++  OH_AudioStreamBuilder_SetEncodingType(builder,
++                                         AUDIOSTREAM_ENCODING_TYPE_RAW);
++
++  // 3. 注册回调
++  OH_AudioRenderer_Callbacks callbacks = {};
++  callbacks.OH_AudioRenderer_OnWriteData = ohaudio_on_write_data;
++  callbacks.OH_AudioRenderer_OnStreamEvent = ohaudio_on_stream_event;
++  callbacks.OH_AudioRenderer_OnInterruptEvent = ohaudio_on_interrupt;
++  callbacks.OH_AudioRenderer_OnError = ohaudio_on_error;
++  OH_AudioStreamBuilder_SetRendererCallback(builder, callbacks, stm);
++
++  // 4. 生成 renderer
++  if (OH_AudioStreamBuilder_GenerateRenderer(builder, &stm->renderer) !=
++      AUDIOSTREAM_SUCCESS) {
++    fprintf(stderr, "[FFX-OHAUDIO] GenerateRenderer failed\n");
++    OH_AudioStreamBuilder_Destroy(builder);
++    delete stm;
++    return CUBEB_ERROR;
++  }
++
++  OH_AudioStreamBuilder_Destroy(builder);
++  stm->state.store(stream_state::INIT);
++  stm->in_use.store(true);
++
++  *stream = reinterpret_cast<cubeb_stream *>(stm);
++  return CUBEB_OK;
++}
++
++static void
++ohaudio_stream_destroy(cubeb_stream * stream) {
++  cubeb_ohaudio_stream * stm = stream_in(stream);
++  if (stm->renderer) {
++    OH_AudioRenderer_Stop(stm->renderer);
++    OH_AudioRenderer_Release(stm->renderer);
++  }
++  stm->in_use.store(false);
++  delete stm;
++}
++
++static int
++ohaudio_stream_start(cubeb_stream * stream) {
++  cubeb_ohaudio_stream * stm = stream_in(stream);
++  if (OH_AudioRenderer_Start(stm->renderer) != AUDIOSTREAM_SUCCESS) {
++    return CUBEB_ERROR;
++  }
++  stm->state.store(stream_state::STARTED);
++  if (stm->state_callback) {
++    stm->state_callback(stm->as_cubeb_stream(), stm->user_ptr, CUBEB_STATE_STARTED);
++  }
++  return CUBEB_OK;
++}
++
++static int
++ohaudio_stream_stop(cubeb_stream * stream) {
++  cubeb_ohaudio_stream * stm = stream_in(stream);
++  if (OH_AudioRenderer_Pause(stm->renderer) != AUDIOSTREAM_SUCCESS) {
++    OH_AudioRenderer_Stop(stm->renderer);
++  }
++  stm->state.store(stream_state::STOPPED);
++  if (stm->state_callback) {
++    stm->state_callback(stm->as_cubeb_stream(), stm->user_ptr, CUBEB_STATE_STOPPED);
++  }
++  return CUBEB_OK;
++}
++
++static int
++ohaudio_stream_get_position(cubeb_stream * stream, uint64_t * position) {
++  cubeb_ohaudio_stream * stm = stream_in(stream);
++  int64_t frames = 0;
++  if (OH_AudioRenderer_GetFramesWritten(stm->renderer, &frames) !=
++      AUDIOSTREAM_SUCCESS) {
++    return CUBEB_ERROR;
++  }
++  *position = static_cast<uint64_t>(frames);
++  return CUBEB_OK;
++}
++
++static int
++ohaudio_stream_get_latency(cubeb_stream * stream, uint32_t * latency) {
++  *latency = 50;  // LATENCY_MODE_NORMAL 近似
++  return CUBEB_OK;
++}
++
++static int
++ohaudio_stream_get_input_latency(cubeb_stream * stream, uint32_t * latency) {
++  return CUBEB_ERROR_NOT_SUPPORTED;
++}
++
++static int
++ohaudio_stream_set_volume(cubeb_stream * stream, float volume) {
++  cubeb_ohaudio_stream * stm = stream_in(stream);
++  stm->volume.store(volume);
++  if (stm->renderer) {
++    return OH_AudioRenderer_SetVolume(stm->renderer, volume) ==
++                   AUDIOSTREAM_SUCCESS
++               ? CUBEB_OK
++               : CUBEB_ERROR;
++  }
++  return CUBEB_OK;
++}
++
++static int
++ohaudio_stream_set_name(cubeb_stream * stream, char const * stream_name) {
++  return CUBEB_ERROR_NOT_SUPPORTED;
++}
++
++static int
++ohaudio_stream_get_current_device(cubeb_stream * stream,
++                                   cubeb_device ** const device) {
++  return CUBEB_ERROR_NOT_SUPPORTED;
++}
++
++static int
++ohaudio_stream_set_input_mute(cubeb_stream * stream, int mute) {
++  return CUBEB_ERROR_NOT_SUPPORTED;
++}
++
++static int
++ohaudio_stream_set_input_processing_params(cubeb_stream * stream,
++                                            cubeb_input_processing_params params) {
++  return CUBEB_ERROR_NOT_SUPPORTED;
++}
++
++static int
++ohaudio_stream_device_destroy(cubeb_stream * stream, cubeb_device * device) {
++  return CUBEB_ERROR_NOT_SUPPORTED;
++}
++
++static int
++ohaudio_stream_register_device_changed_callback(
++    cubeb_stream * stream,
++    cubeb_device_changed_callback device_changed_callback) {
++  return CUBEB_ERROR_NOT_SUPPORTED;
++}
++
++static int
++ohaudio_enumerate_devices(cubeb * context, cubeb_device_type type,
++                           cubeb_device_collection * collection) {
++  return CUBEB_ERROR_NOT_SUPPORTED;
++}
++
++static int
++ohaudio_device_collection_destroy(cubeb * context,
++                                   cubeb_device_collection * collection) {
++  return CUBEB_OK;
++}
++
++static int
++ohaudio_register_device_collection_changed(
++    cubeb * context, cubeb_device_type devtype,
++    cubeb_device_collection_changed_callback callback, void * user_ptr) {
++  return CUBEB_ERROR_NOT_SUPPORTED;
++}
++
++const struct cubeb_ops ohaudio_ops = {
++    /*.init =*/ohaudio_init,
++    /*.get_backend_id =*/ohaudio_get_backend_id,
++    /*.get_max_channel_count =*/ohaudio_get_max_channel_count,
++    /*.get_min_latency =*/ohaudio_get_min_latency,
++    /*.get_preferred_sample_rate =*/ohaudio_get_preferred_sample_rate,
++    /*.get_supported_input_processing_params =*/
++    ohaudio_get_supported_input_processing_params,
++    /*.enumerate_devices =*/ohaudio_enumerate_devices,
++    /*.device_collection_destroy =*/ohaudio_device_collection_destroy,
++    /*.destroy =*/ohaudio_destroy,
++    /*.stream_init =*/ohaudio_stream_init,
++    /*.stream_destroy =*/ohaudio_stream_destroy,
++    /*.stream_start =*/ohaudio_stream_start,
++    /*.stream_stop =*/ohaudio_stream_stop,
++    /*.stream_get_position =*/ohaudio_stream_get_position,
++    /*.stream_get_latency =*/ohaudio_stream_get_latency,
++    /*.stream_get_input_latency =*/ohaudio_stream_get_input_latency,
++    /*.stream_set_volume =*/ohaudio_stream_set_volume,
++    /*.stream_set_name =*/ohaudio_stream_set_name,
++    /*.stream_get_current_device =*/ohaudio_stream_get_current_device,
++    /*.stream_set_input_mute =*/ohaudio_stream_set_input_mute,
++    /*.stream_set_input_processing_params =*/
++    ohaudio_stream_set_input_processing_params,
++    /*.stream_device_destroy =*/ohaudio_stream_device_destroy,
++    /*.stream_register_device_changed_callback =*/
++    ohaudio_stream_register_device_changed_callback,
++    /*.register_device_collection_changed =*/
++    ohaudio_register_device_collection_changed,
++};

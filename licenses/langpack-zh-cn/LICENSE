@@ -1,0 +1,11 @@
+zh-CN language pack for Firefox 158.0
+
+Source: https://addons.mozilla.org/firefox/downloads/latest/langpack-zh-cn/
+Licence: MPL-2.0 (see https://www.mozilla.org/en-US/MPL/2.0/)
+
+The archive is the official Mozilla-published language pack
+(langpack-zh-CN@firefox.mozilla.org, version 158.0.20261019.185856).
+Mozilla distributes its add-ons, including language packs, under MPL-2.0.
+
+The full text of the Mozilla Public License 2.0 is in the `firefox` directory
+of this folder.

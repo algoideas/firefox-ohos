@@ -1,0 +1,10 @@
+{
+  "app": {
+    "bundleName": "com.ohos.firefox",
+    "vendor": "mozilla-ohos",
+    "versionCode": 15800000,
+    "versionName": "158.0",
+    "icon": "$media:app_icon",
+    "label": "$string:app_name"
+  }
+}

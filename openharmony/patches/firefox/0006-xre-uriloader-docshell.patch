@@ -1,0 +1,1144 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Firefox for OpenHarmony <dev@firefox-ohos.invalid>
+Date: Thu, 1 Jan 2026 00:00:00 +0000
+Subject: [PATCH] toolkit/xre, uriloader, docshell and dom: single-process startup
+
+---
+ 40 file(s) changed, 471 insertion(s)(+), 70 deletion(s)(-)
+
+--- a/toolkit/xre/nsAppRunner.cpp
++++ b/toolkit/xre/nsAppRunner.cpp
+@@ -562,6 +562,21 @@
+   }
+   gBrowserTabsRemoteAutostartInitialized = true;
+ 
++#ifdef __OHOS__
++  // OpenHarmony cannot fork/exec the firefox binary, so any child process
++  // (content / extension / GPU / RDD / socket) exits with status 127 and
++  // nothing ever renders -> black screen. Force e10s off so all content loads
++  // in the parent process. The MOZ_FORCE_DISABLE_E10S env var is gated behind
++  // MOZILLA_OFFICIAL (allowDisablingE10s), which this official build defines,
++  // so the env var alone cannot disable e10s here.
++  // (without this the tab's <browser>
++  //  is created remote and its frameLoader never completes in-process, so
++  //  GetPrimaryContentShell stays null and no page ever loads)
++  gBrowserTabsRemoteAutostart = false;
++  gBrowserTabsRemoteStatus = kE10sForceDisabled;
++  return false;
++#endif
++
+   // If we're not in the parent process, we are running E10s.
+   if (!XRE_IsParentProcess()) {
+     gBrowserTabsRemoteAutostart = true;
+@@ -4484,6 +4499,13 @@
+   atexit(UnexpectedExit);
+   auto expectedShutdown = mozilla::MakeScopeExit([&] { MozExpectedExit(); });
+ 
++#ifdef __OHOS__
++  // OHOS-FFX: 嵌入式启动(libffxbridge 直接调 XRE_main)没有 main(),
++  // StartupTimeline::START 从未被记录; 前端 tabs.js 读
++  // Services.startup.getStartupInfo().start 得到 undefined → TypeError,
++  // 中断 tab 创建, 内容页无法加载。RecordOnce 不覆盖已有记录。
++  StartupTimeline::RecordOnce(StartupTimeline::START);
++#endif
+   StartupTimeline::Record(StartupTimeline::MAIN);
+ 
+   // On Windows, to get working console arrangements so help/version/etc
+@@ -6245,6 +6267,26 @@
+       rv = mozJSModuleLoader::Get()->ImportESModule(
+           jsapi.cx(), "resource://gre/modules/AppConstants.sys.mjs"_ns, &mod);
+       if (NS_FAILED(rv)) {
++#ifdef __OHOS__
++        // OHOS-FFX 诊断: 金丝雀模块导入失败时输出 rv 与 JS 异常文本,
++        // 否则只剩 "installation seems to be incomplete" 无法定位根因
++        {
++          Output(true, "AppConstants canary import rv=0x%08" PRIx32,
++                 static_cast<uint32_t>(rv));
++          JSContext* cx = jsapi.cx();
++          if (JS_IsExceptionPending(cx)) {
++            JS::Rooted<JS::Value> exn(cx);
++            if (JS_GetPendingException(cx, &exn)) {
++              JS::Rooted<JSString*> msg(cx, JS::ToString(cx, exn));
++              if (msg) {
++                if (JS::UniqueChars u = JS_EncodeStringToUTF8(cx, msg)) {
++                  Output(true, "canary JS error: %s", u.get());
++                }
++              }
++            }
++          }
++        }
++#endif
+         return NS_ERROR_OMNIJAR_OR_DIR_MISSING;
+       }
+     }
+--- a/toolkit/xre/nsNativeAppSupportUnix.cpp
++++ b/toolkit/xre/nsNativeAppSupportUnix.cpp
+@@ -22,6 +22,11 @@
+ #include "mozilla/Services.h"
+ #include "mozilla/XREAppData.h"
+ 
++#ifdef __OHOS__
++// OpenHarmony: force GDK OHOS backend (validated in mpv port)
++static const char kOhosGdkBackend[] = "GDK_BACKEND=ohos";
++#endif
++
+ #include <stdlib.h>
+ #include <glib.h>
+ #include <glib-object.h>
+--- a/toolkit/components/remote/moz.build
++++ b/toolkit/components/remote/moz.build
+@@ -37,11 +37,14 @@
+         ]
+         CXXFLAGS += CONFIG["MOZ_DBUS_CFLAGS"]
+     else:
+-        SOURCES += [
+-            "nsGTKRemoteServer.cpp",
+-            "nsXRemoteClient.cpp",
+-            "nsXRemoteServer.cpp",
+-        ]
++        # OpenHarmony port: the X11 remote implementation (gdkx.h → X11/Xlib.h)
++        # can not build without X11 headers; OHOS has neither X11 nor DBus.
++        if CONFIG["MOZ_X11"]:
++            SOURCES += [
++                "nsGTKRemoteServer.cpp",
++                "nsXRemoteClient.cpp",
++                "nsXRemoteServer.cpp",
++            ]
+     CXXFLAGS += CONFIG["MOZ_GTK3_CFLAGS"]
+ 
+ if CONFIG["MOZ_WIDGET_TOOLKIT"] == "windows":
+--- a/toolkit/components/remote/nsRemoteService.cpp
++++ b/toolkit/components/remote/nsRemoteService.cpp
+@@ -3,11 +3,14 @@
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ 
+ #include "nsRemoteClient.h"
++// OpenHarmony port: without DBus the GTK remote implementation is X11-based
++// (nsGTKRemoteServer.h → gdkx.h → X11/Xlib.h), which cannot build on OHOS.
++// Gate the X11 branch on MOZ_X11 so OHOS (no X11, no DBus) falls through to
+ #ifdef MOZ_WIDGET_GTK
+-#  ifdef MOZ_ENABLE_DBUS
++#  if defined(MOZ_ENABLE_DBUS)
+ #    include "nsDBusRemoteServer.h"
+ #    include "nsDBusRemoteClient.h"
+-#  else
++#  elif defined(MOZ_X11)
+ #    include "nsGTKRemoteServer.h"
+ #    include "nsXRemoteClient.h"
+ #  endif
+@@ -195,7 +198,7 @@
+ #ifdef MOZ_WIDGET_GTK
+ #  if defined(MOZ_ENABLE_DBUS)
+   client = MakeUnique<nsDBusRemoteClient>(mStartupToken);
+-#  else
++#  elif defined(MOZ_X11)
+   client = MakeUnique<nsXRemoteClient>(mStartupToken);
+ #  endif
+ #elif defined(XP_WIN)
+@@ -257,7 +260,7 @@
+ #ifdef MOZ_WIDGET_GTK
+ #  if defined(MOZ_ENABLE_DBUS)
+   mRemoteServer = MakeUnique<nsDBusRemoteServer>();
+-#  else
++#  elif defined(MOZ_X11)
+   mRemoteServer = MakeUnique<nsGTKRemoteServer>();
+ #  endif
+ #elif defined(XP_WIN)
+--- a/toolkit/library/libxul.symbols
++++ b/toolkit/library/libxul.symbols
+@@ -1,5 +1,32 @@
+ XRE_GetBootstrap
+ uprofiler_get
++# OpenHarmony runtime-navigation glue (FFXBridgeGlue.cpp) — dlsym'd by libffxbridge.so
++FirefoxOHOSLoadURI
++FirefoxOHOSGetNavState
++FirefoxOHOSInitNav
++FirefoxOHOSGoBack
++FirefoxOHOSGoForward
++FirefoxOHOSReload
++FirefoxOHOSStop
++FirefoxOHOSGetTitle
++FirefoxOHOSSetTitleCallback
++FirefoxOHOSSetFullscreenCallback
++FirefoxOHOSToggleFullscreenForWidget
++FirefoxOHOSReloadWidget
++FirefoxOHOSZoomWidget
++FirefoxOHOSDoCommandWidget
++FirefoxOHOSCloseWidget
++# OpenHarmony soft-keyboard hook (nsWindow.cpp) — dlsym'd by libffxbridge.so,
++# written by firefox_bridge on startup, invoked from nsWindow::SetInputContext
++gdk_ohos_notify_ime_focus
++# libgdk-3.so right after SET_BUFFER_GEOMETRY on resize; forces the next
++# presented frame to be full-damage so the rebuilt EGL surface never shows
++# an uninitialised (black) buffer.
++gdk_ohos_notify_buffer_resized
++# feeds nsFilePicker(__OHOS__) ⇄ ArkTS DocumentViewPicker
++FirefoxOHOSFilePickerSetEmitter
++FirefoxOHOSFilePickerEmit
++FirefoxOHOSFilePickerResolve
+ #ifdef XP_IOS
+ MainProcessInit
+ ChildProcessInit
+--- a/xpcom/build/BinaryPath.h
++++ b/xpcom/build/BinaryPath.h
+@@ -147,6 +147,21 @@
+ 
+ #elif defined(XP_LINUX) || defined(XP_SOLARIS)
+   static nsresult Get(char aResult[MAXPATHLEN]) {
++#  if defined(__OHOS__)
++    // OpenHarmony: /proc/self/exe points to appspawn, not firefox.
++    // Check MOZ_APP_LAUNCHER first to get the correct binary path.
++    // (否则 greDir = parent(/proc/self/exe) = /system/bin/，Omnijar::Init
++    //  在错误目录找不到 omni.ja → resource://gre 全部 NS_ERROR_FILE_NOT_FOUND
++    //  → "The installation seems to be incomplete"，真机已复现)
++    const char* launcher = getenv("MOZ_APP_LAUNCHER");
++    if (launcher) {
++      ssize_t len = static_cast<ssize_t>(strlen(launcher));
++      if (len < MAXPATHLEN) {
++        memcpy(aResult, launcher, len + 1);
++        return NS_OK;
++      }
++    }
++#  endif
+ #  if defined(XP_SOLARIS)
+     const char path[] = "/proc/self/path/a.out";
+ #  else
+--- a/uriloader/exthandler/nsExternalHelperAppService.cpp
++++ b/uriloader/exthandler/nsExternalHelperAppService.cpp
+@@ -31,6 +31,7 @@
+ #include "nsIURL.h"
+ #include "nsIFile.h"
+ #include "nsIFileURL.h"
++#include "nsIFilePicker.h"
+ #include "nsIChannel.h"
+ #include "nsAppDirectoryServiceDefs.h"
+ #include "nsICategoryManager.h"
+@@ -1937,7 +1938,7 @@
+   }
+   // Additionally, if we are asked by the OS to open a local file,
+   // automatically downloading it to create a second copy of that file doesn't
+-  // really make sense. We should ask the user what they want to do.
++  // really make sense. We should ask the user what to do.
+   if (mSourceUrl->SchemeIs("file") && !alwaysAsk &&
+       action == nsIMIMEInfo::saveToDisk) {
+     alwaysAsk = true;
+@@ -1977,6 +1978,13 @@
+ #endif
+ 
+   if (alwaysAsk) {
++#ifdef __OHOS__
++    // 口），HelperAppDlg.reallyShow() 失败后直接 cancel，表现为“点下载链接毫无
++    // 反应”。这里跳过 UCT 对话框，直接走保存目的地选择（nsIFilePicker Save 模式
++    // → OHOS DocumentViewPicker），下载落盘复用 Save Page As 的暂存/拷贝通路。
++    rv = PromptForSaveDestination();
++    NS_ENSURE_SUCCESS(rv, rv);
++#else
+     // Display the dialog
+     mDialog = do_CreateInstance(NS_HELPERAPPLAUNCHERDLG_CONTRACTID, &rv);
+     NS_ENSURE_SUCCESS(rv, rv);
+@@ -1991,6 +1999,7 @@
+ 
+     // what do we do if the dialog failed? I guess we should call Cancel and
+     // abort the load....
++#endif
+   } else {
+     // We need to do the save/open immediately, then.
+     if (action == nsIMIMEInfo::useHelperApp ||
+@@ -2601,6 +2610,9 @@
+ // PromptForSaveDestination should only be called by the helper app dialog which
+ // allows the user to say launch with application or save to disk.
+ NS_IMETHODIMP nsExternalAppHandler::PromptForSaveDestination() {
++#ifdef __OHOS__
++  return PromptForSaveDestinationOHOS();
++#else
+   if (mCanceled) return NS_OK;
+ 
+   if (mForceSave || mForceSaveInternallyHandled) {
+@@ -2623,7 +2635,111 @@
+   }
+ 
+   return NS_OK;
++#endif  // __OHOS__
+ }
++
++#ifdef __OHOS__
++namespace {
++class OHOSSavePickerCallback final : public nsIFilePickerShownCallback {
++ public:
++  OHOSSavePickerCallback(nsExternalAppHandler* aHandler,
++                         nsIFilePicker* aPicker)
++      : mHandler(aHandler), mPicker(aPicker) {}
++
++  NS_DECL_ISUPPORTS
++  NS_IMETHOD Done(nsIFilePicker::ResultCode aResult) override {
++    // 常驻诊断：每次内容下载保存只打一行，便于区分“picker 取消”与
++    // “请求未到达 ArkTS”。结果码 0=OK/1=cancel/2=replace。
++    fprintf(stderr, "[ffx-dl] picker done result=%d\n", int(aResult));
++    if (aResult == nsIFilePicker::returnOK ||
++        aResult == nsIFilePicker::returnReplace) {
++      nsCOMPtr<nsIFile> file;
++      if (NS_SUCCEEDED(mPicker->GetFile(getter_AddRefs(file))) && file) {
++        mHandler->SaveDestinationAvailable(file, false);
++        return NS_OK;
++      }
++    }
++    mHandler->Cancel(NS_BINDING_ABORTED);
++    return NS_OK;
++  }
++
++ private:
++  ~OHOSSavePickerCallback() = default;
++  RefPtr<nsExternalAppHandler> mHandler;
++  nsCOMPtr<nsIFilePicker> mPicker;
++};
++NS_IMPL_ISUPPORTS(OHOSSavePickerCallback, nsIFilePickerShownCallback)
++}  // namespace
++
++// unknownContentType 独立 XUL 窗口。直接创建 nsIFilePicker(Save) 走
++// OHOS DocumentViewPicker, 用户确认后交回 SaveDestinationAvailable;
++// 下载数据先写暂存文件, 由 ArkTS 轮询拷出到系统目录。
++nsresult nsExternalAppHandler::PromptForSaveDestinationOHOS() {
++  if (mCanceled) return NS_OK;
++
++  if (mForceSave || mForceSaveInternallyHandled) {
++    mMimeInfo->SetPreferredAction(nsIMIMEInfo::saveToDisk);
++  }
++
++  nsString defaultName = mSuggestedFileName;
++  nsString fileExt;
++  if (!defaultName.IsEmpty()) {
++    int32_t pos = defaultName.RFindChar('.');
++    if (pos >= 0) {
++      fileExt = Substring(defaultName, pos);
++    }
++  }
++  if (defaultName.IsEmpty()) {
++    defaultName = mTempLeafName;
++  }
++  if (fileExt.IsEmpty()) {
++    fileExt = mFileExtension;
++  }
++
++  nsCOMPtr<nsIFilePicker> picker =
++      do_CreateInstance("@mozilla.org/filepicker;1");
++  if (!picker) {
++    Cancel(NS_BINDING_ABORTED);
++    return NS_ERROR_FAILURE;
++  }
++
++  // 保持 handler 存活到 picker 回调 (取消/落盘由回调驱动)。
++  nsCOMPtr<nsIHelperAppLauncher> kungFuDeathGrip(this);
++  RefPtr<BrowsingContext> bc = mBrowsingContext;
++  if (!bc) {
++    nsCOMPtr<nsIInterfaceRequestor> parent = GetDialogParent();
++    nsCOMPtr<nsIDOMWindow> domWindow = do_GetInterface(parent);
++    if (nsCOMPtr<nsPIDOMWindowOuter> outerWindow =
++            do_QueryInterface(domWindow)) {
++      bc = outerWindow->GetBrowsingContext();
++    } else if (nsCOMPtr<nsPIDOMWindowInner> innerWindow =
++                   do_QueryInterface(domWindow)) {
++      bc = innerWindow->GetBrowsingContext();
++    }
++  }
++  nsresult rv =
++      picker->Init(bc, u"保存文件"_ns, nsIFilePicker::modeSave, nullptr);
++  if (NS_FAILED(rv)) {
++    Cancel(NS_BINDING_ABORTED);
++    return rv;
++  }
++  if (!defaultName.IsEmpty()) {
++    picker->SetDefaultString(defaultName);
++  }
++  if (!fileExt.IsEmpty()) {
++    picker->SetDefaultExtension(Substring(fileExt, 1));
++  }
++
++  RefPtr<OHOSSavePickerCallback> callback =
++      new OHOSSavePickerCallback(this, picker);
++  rv = picker->Open(callback);
++  if (NS_FAILED(rv)) {
++    Cancel(NS_BINDING_ABORTED);
++  }
++  return rv;
++}
++#endif  // __OHOS__
++
+ nsresult nsExternalAppHandler::ContinueSave(nsIFile* aNewFileLocation) {
+   if (mCanceled) return NS_OK;
+ 
+--- a/uriloader/exthandler/nsExternalHelperAppService.h
++++ b/uriloader/exthandler/nsExternalHelperAppService.h
+@@ -495,6 +495,9 @@
+    * a dialog to when prompting the user for a download.
+    */
+   already_AddRefed<nsIInterfaceRequestor> GetDialogParent();
++#ifdef __OHOS__
++  nsresult PromptForSaveDestinationOHOS();
++#endif
+   /**
+    * Creates the temporary file for the download and an output stream for it.
+    * Upon successful return, both mTempFile and mSaver will be valid.
+--- a/uriloader/exthandler/nsMIMEInfoImpl.cpp
++++ b/uriloader/exthandler/nsMIMEInfoImpl.cpp
+@@ -22,6 +22,14 @@
+ #include "xpcpublic.h"
+ #include "nsIGIOService.h"
+ 
++#ifdef __OHOS__
++#include <cstring>
++// FFXBridgeGlue.cpp provides this; forwards the request to the ArkTS file
++// picker channel (registered by FilePickerUtil).
++extern "C" __attribute__((visibility("default"))) void
++FirefoxOHOSFilePickerEmit(const char* aJSON);
++#endif
++
+ static bool sInitializedOurData = false;
+ mozilla::StaticRefPtr<nsIFile> sOurAppFile;
+ 
+@@ -318,6 +326,36 @@
+     return NS_OK;
+   }
+ 
++#ifdef __OHOS__
++  // staging file (the real file was copied to a FAF URI after the system
++  // save picker). Gecko cannot launch that URI by path, so forward the
++  // request to ArkTS, which maps staging path -> target URI and starts a
++  // viewer with ohos.want.action.viewData.
++  if (aFile) {
++    nsAutoCString nativePath;
++    if (NS_SUCCEEDED(aFile->GetNativePath(nativePath)) &&
++        !nativePath.IsEmpty()) {
++      const char* home = getenv("HOME");
++      size_t homeLen = home ? strlen(home) : 0;
++      if (homeLen > 0 && nativePath.Length() > homeLen &&
++          strncmp(nativePath.get(), home, homeLen) == 0 &&
++          nativePath.CharAt(homeLen) == '/') {
++        nsAutoCString json("{\"event\":\"open\",\"path\":\"");
++        for (uint32_t i = 0; i < nativePath.Length(); ++i) {
++          char c = nativePath.CharAt(i);
++          if (c == '"' || c == '\\') {
++            json.Append('\\');
++          }
++          json.Append(c);
++        }
++        json.AppendLiteral("\"}");
++        FirefoxOHOSFilePickerEmit(json.get());
++        return NS_OK;
++      }
++    }
++  }
++#endif
++
+   if (mPreferredAction == useSystemDefault) {
+     return LaunchDefaultWithFile(aFile);
+   }
+--- a/docshell/base/CanonicalBrowsingContext.cpp
++++ b/docshell/base/CanonicalBrowsingContext.cpp
+@@ -3823,6 +3823,13 @@
+     return false;
+   }
+ 
++#ifdef __OHOS__
++  // with focus in the URL bar (e.g. the user typed a download URL) the
++  // chrome-document focus chain below rejects the picker and the download is
++  // silently cancelled.  An active tab is the port's reliable signal.
++  return true;
++#endif
++
+   mozilla::dom::Element* topFrameElement = GetTopFrameElement();
+   if (!mozilla::StaticPrefs::
+           browser_disable_pickers_in_hidden_extension_pages() &&
+--- a/dom/base/nsFocusManager.cpp
++++ b/dom/base/nsFocusManager.cpp
+@@ -1702,6 +1702,14 @@
+       nsGkAtoms::noautofocus);
+ }
+ 
++#ifdef __OHOS__
++// g_ohos_interactive_popup_open 在 XUL Panel 型 popup (≡ 菜单) 打开期间
++// 非零; g_ohos_popup_doc 指向该面板的 chrome 文档. 下方 SetFocusInner 用
++// 它们把 DOM 焦点钉在面板文档上, 阻止网页自动重聚焦抢走按键路由.
++extern "C" int32_t g_ohos_interactive_popup_open;
++extern "C" void* g_ohos_popup_doc;
++#endif
++
+ Maybe<uint64_t> nsFocusManager::SetFocusInner(Element* aNewContent,
+                                               int32_t aFlags,
+                                               bool aFocusChanged,
+@@ -1741,6 +1749,23 @@
+     newBrowsingContext = newWindow->GetBrowsingContext();
+   }
+ 
++#ifdef __OHOS__
++  // 文档上. 网页 (如百度搜索框) 会在面板打开 2-8 秒后自动重聚焦其输入框,
++  // 若放行则焦点文档变为 content, 方向键/Enter 的按键路由随之被抢走
++  // (OHOS 按键派发跟随焦点管理器认定的焦点文档). 这里拒绝一切指向非面板
++  // 文档的焦点变更, 焦点保持在 chrome 菜单项, 按键路由不被抢. 面板关闭
++  // (计数归零) 后此检查自动失效, 焦点行为恢复正常.
++  // 用目标窗口的文档比较, 不要解引用 elementToFocus->OwnerDoc():
++  // about:preferences 导航期间 DOM 元素可能已在文档销毁流程中, mNodeInfo
++  // 已失效, OwnerDoc() 会 SIGSEGV@0x28 (2026-12-07 真机 cppcrash
++  // 20261207181106615 实证). 窗口文档由 newWindow 提供, 生命周期稳定.
++  if (g_ohos_interactive_popup_open > 0 && g_ohos_popup_doc && newWindow) {
++    if (static_cast<void*>(newWindow->GetExtantDoc()) != g_ohos_popup_doc) {
++      return Nothing();
++    }
++  }
++#endif
++
+   // if the element is already focused, just return. Note that this happens
+   // after the frame check above so that we compare the element that will be
+   // focused rather than the frame it is in.
+--- a/dom/base/nsContentUtils.cpp
++++ b/dom/base/nsContentUtils.cpp
+@@ -962,7 +962,7 @@
+ template <class GetParentStruct>
+ class MOZ_STACK_CLASS CommonAncestors final {
+  public:
+-  using NodeType = GetParentStruct::NodeType;
++  using NodeType = typename GetParentStruct::NodeType;
+ 
+   /**
+    * @param aNode1 A DOM node or something which may have ancestors.
+@@ -10662,10 +10662,14 @@
+                   radius, aTouches[i].mRotationAngle, pressure);
+     if (aTouches[i].mAltitudeAngle.WasPassed()) {
+       MOZ_ASSERT(aTouches[i].mAzimuthAngle.WasPassed());
+-      t->mAngle.emplace(aTouches[i].mAltitudeAngle.Value(),
+-                        aTouches[i].mAzimuthAngle.Value());
++      // parenthesized placement-new T(...), which fails for aggregates on
++      // clang 15 (P0960). Brace-initialize the aggregate explicitly.
++      t->mAngle.emplace(WidgetPointerHelper::Angle{
++          aTouches[i].mAltitudeAngle.Value(),
++          aTouches[i].mAzimuthAngle.Value()});
+     } else {
+-      t->mTilt.emplace(aTouches[i].mTiltX, aTouches[i].mTiltY);
++      t->mTilt.emplace(WidgetPointerHelper::Tilt{aTouches[i].mTiltX,
++                                                 aTouches[i].mTiltY});
+     }
+     t->twist = aTouches[i].mTwist;
+     event.mTouches.AppendElement(t);
+--- a/dom/base/StructuredCloneHolder.cpp
++++ b/dom/base/StructuredCloneHolder.cpp
+@@ -1069,7 +1069,10 @@
+   // We store the position of the inputStream in the array as index.
+   if (JS_WriteUint32Pair(aWriter, SCTAG_DOM_INPUTSTREAM,
+                          aHolder->InputStreams().Length())) {
+-    aHolder->InputStreams().AppendElement(WrapNotNull(aInputStream));
++    // parenthesized placement-new, which fails for aggregates on clang 15
++    // (P0960). Brace-initialize the EagerIPCStream aggregate explicitly.
++    aHolder->InputStreams().AppendElement(
++        EagerIPCStream{WrapNotNull(aInputStream)});
+     return true;
+   }
+ 
+--- a/dom/events/Touch.cpp
++++ b/dom/events/Touch.cpp
+@@ -68,7 +68,8 @@
+              LayoutDeviceIntPoint aRadius, float aRotationAngle, float aForce,
+              int32_t aTiltX, int32_t aTiltY, int32_t aTwist)
+     : Touch(aIdentifier, aPoint, aRadius, aRotationAngle, aForce) {
+-  mTilt.emplace(aTiltX, aTiltY);
++  // placement-new T(...), which fails for aggregates on clang 15 (P0960).
++  mTilt.emplace(WidgetPointerHelper::Tilt{aTiltX, aTiltY});
+   twist = aTwist;
+ }
+ 
+--- a/dom/flex/Flex.h
++++ b/dom/flex/Flex.h
+@@ -6,6 +6,10 @@
+ #define mozilla_dom_Flex_h
+ 
+ #include "mozilla/dom/FlexBinding.h"
++// a forward declaration; the complete type used to arrive from a sibling TU
++// in the large UnifiedBindings group. With smaller unified groups
++// FindAssociatedGlobal<Element> needs the complete type.
++#include "mozilla/dom/Element.h"
+ #include "nsISupports.h"
+ #include "nsWrapperCache.h"
+ 
+--- a/dom/html/EditContext.cpp
++++ b/dom/html/EditContext.cpp
+@@ -569,8 +569,9 @@
+               static_cast<void*>(this), __func__, aEvent.mOffset,
+               aEvent.mLength, aEvent.mDirection,
+               aEvent.mExpandToClusterBoundary);
+-  TextRange range(std::min(aEvent.mOffset, TextLength()),
+-                  std::min(aEvent.mOffset + aEvent.mLength, TextLength()));
++  // (P0960) needs clang 16; the OHOS NDK clang 15 only supports brace form.
++  TextRange range{std::min(aEvent.mOffset, TextLength()),
++                  std::min(aEvent.mOffset + aEvent.mLength, TextLength())};
+   if (aEvent.ShouldExpandToClusterBoundary()) {
+     range = ExpandRangeToClusterBoundaries(range);
+   }
+--- a/dom/indexedDB/ActorsChild.cpp
++++ b/dom/indexedDB/ActorsChild.cpp
+@@ -1963,8 +1963,9 @@
+   if (!DeserializeCloneInfos(aResponse.cloneInfos(), cloneInfos)) {
+     return nullptr;
+   }
+-  ObjectStoreRecordsData data(std::move(aResponse.keys()),
+-                              std::move(cloneInfos));
++  // (P0960) needs clang 16; the OHOS NDK clang 15 only supports brace form.
++  ObjectStoreRecordsData data{std::move(aResponse.keys()),
++                              std::move(cloneInfos)};
+ 
+   return MakeDeferredResultRunnable(
+       [infos = std::move(data)](auto& request, auto&& transaction) mutable {
+@@ -1988,9 +1989,10 @@
+   if (!DeserializeCloneInfos(aResponse.cloneInfos(), cloneInfos)) {
+     return nullptr;
+   }
+-  IndexRecordsData data(std::move(aResponse.keys()),
++  // (P0960) needs clang 16; the OHOS NDK clang 15 only supports brace form.
++  IndexRecordsData data{std::move(aResponse.keys()),
+                         std::move(aResponse.primaryKeys()),
+-                        std::move(cloneInfos));
++                        std::move(cloneInfos)};
+ 
+   return MakeDeferredResultRunnable(
+       [infos = std::move(data)](auto& request, auto&& transaction) mutable {
+--- a/dom/ipc/RemoteType.h
++++ b/dom/ipc/RemoteType.h
+@@ -236,6 +236,15 @@
+     T RemoteType::* mMember;
+   };
+ 
++#ifdef __OHOS__
++  // which lacks full aggregate CTAD (P1816, complete in clang 17). The
++  // braced entries below (`Attr{...}` with no explicit template argument)
++  // therefore fail deduction; provide an explicit guide. The name argument
++  // is always nsLiteralCString and is deduced independently.
++  template <typename T, typename S>
++  Attr(S, T RemoteType::*) -> Attr<T>;
++#endif
++
+   // Tuple describing the various RemoteType attributes which should be
+   // serialized into the remote type with URIParams.
+   static constexpr std::tuple kAttrs{
+--- a/dom/reporting/ReportingHeader.cpp
++++ b/dom/reporting/ReportingHeader.cpp
+@@ -880,8 +880,10 @@
+ }
+ 
+ void EndpointsList::RemoveEndpoint(const nsACString& aEndpointName) {
+-  const auto it = std::ranges::find_if(
+-      mData, [&aEndpointName](const ReportingHeader::Endpoint& aEndpoint) {
++  // std::ranges::find_if; use the iterator-based std::find_if.
++  const auto it = std::find_if(
++      mData.begin(), mData.end(),
++      [&aEndpointName](const ReportingHeader::Endpoint& aEndpoint) {
+         return aEndpoint.mEndpointName == aEndpointName;
+       });
+   if (it != std::end(mData)) {
+--- a/dom/svg/SVGAnimatedIntegerPair.cpp
++++ b/dom/svg/SVGAnimatedIntegerPair.cpp
+@@ -144,7 +144,10 @@
+ void SVGAnimatedIntegerPair::SetAnimValue(const int32_t aValue[2],
+                                           SVGElement* aSVGElement) {
+   PairValues value(aValue[0], aValue[1]);
+-  if (mIsAnimated && std::ranges::equal(mAnimVal, value)) {
++  // std::ranges::equal; use the iterator-based std::equal.
++  if (mIsAnimated &&
++      std::equal(mAnimVal.begin(), mAnimVal.end(), value.begin(),
++                 value.end())) {
+     return;
+   }
+   mAnimVal = value;
+--- a/dom/svg/SVGAnimatedNumberPair.cpp
++++ b/dom/svg/SVGAnimatedNumberPair.cpp
+@@ -136,7 +136,10 @@
+ void SVGAnimatedNumberPair::SetBaseValues(float aValue1, float aValue2,
+                                           SVGElement* aSVGElement) {
+   PairValues value(aValue1, aValue2);
+-  if (mIsBaseSet && std::ranges::equal(mBaseVal, value)) {
++  // std::ranges::equal; use the iterator-based std::equal.
++  if (mIsBaseSet &&
++      std::equal(mBaseVal.begin(), mBaseVal.end(), value.begin(),
++                 value.end())) {
+     return;
+   }
+ 
+@@ -152,7 +155,10 @@
+ void SVGAnimatedNumberPair::SetAnimValue(const float aValue[2],
+                                          SVGElement* aSVGElement) {
+   PairValues value(aValue[0], aValue[1]);
+-  if (mIsAnimated && std::ranges::equal(mAnimVal, value)) {
++  // std::equal for the OHOS clang-15 libc++.
++  if (mIsAnimated &&
++      std::equal(mAnimVal.begin(), mAnimVal.end(), value.begin(),
++                 value.end())) {
+     return;
+   }
+   mAnimVal = value;
+--- a/dom/svg/SVGAnimatedPathSegList.cpp
++++ b/dom/svg/SVGAnimatedPathSegList.cpp
+@@ -135,8 +135,9 @@
+         return StylePathCommand::Arc(
+             MakeEndPoint(PositionType::Absolute, mInit.mValues[5],
+                          mInit.mValues[6]),
+-            StyleArcRadii<float>(mInit.mValues[0],
+-                                 StyleOptional<float>::Some(mInit.mValues[1])),
++            // initialization (P0960) needs clang 16; brace form on clang 15.
++            StyleArcRadii<float>{mInit.mValues[0],
++                                 StyleOptional<float>::Some(mInit.mValues[1])},
+             mInit.mValues[4] ? StyleArcSweep::Cw : StyleArcSweep::Ccw,
+             mInit.mValues[3] ? StyleArcSize::Large : StyleArcSize::Small,
+             mInit.mValues[2]);
+@@ -144,8 +145,8 @@
+         return StylePathCommand::Arc(
+             MakeEndPoint(PositionType::Relative, mInit.mValues[5],
+                          mInit.mValues[6]),
+-            StyleArcRadii<float>(mInit.mValues[0],
+-                                 StyleOptional<float>::Some(mInit.mValues[1])),
++            StyleArcRadii<float>{mInit.mValues[0],
++                                 StyleOptional<float>::Some(mInit.mValues[1])},
+             mInit.mValues[4] ? StyleArcSweep::Cw : StyleArcSweep::Ccw,
+             mInit.mValues[3] ? StyleArcSize::Large : StyleArcSize::Small,
+             mInit.mValues[2]);
+--- a/layout/base/nsBidiPresUtils.cpp
++++ b/layout/base/nsBidiPresUtils.cpp
+@@ -2511,7 +2511,8 @@
+   nsDependentSubstring text(aText, aLength);
+   auto separatorIndex = text.FindCharInSet(kSeparators);
+   if (separatorIndex == kNotFound) {
+-    UniquePtr bidiEngine = aPresContext->GetBidiEngine();
++    // clang 17; `auto` avoids the deduction entirely.
++    auto bidiEngine = aPresContext->GetBidiEngine();
+     auto rv = ProcessText(text.BeginReading(), text.Length(), aBaseLevel,
+                           aPresContext, processor, aMode, aPosResolve,
+                           aPosResolveCount, aWidth, *bidiEngine);
+@@ -2523,7 +2524,7 @@
+   // processing, so make a local copy.
+   nsAutoString localText(text);
+   ReplaceSeparators(localText, separatorIndex);
+-  UniquePtr bidiEngine = aPresContext->GetBidiEngine();
++  auto bidiEngine = aPresContext->GetBidiEngine();
+   auto rv = ProcessText(localText.BeginReading(), localText.Length(),
+                         aBaseLevel, aPresContext, processor, aMode, aPosResolve,
+                         aPosResolveCount, aWidth, *bidiEngine);
+--- a/layout/generic/ScrollContainerFrame.cpp
++++ b/layout/generic/ScrollContainerFrame.cpp
+@@ -334,7 +334,8 @@
+   nsContainerFrame::Init(aContent, aParent, aPrevInFlow);
+   MOZ_ASSERT(aContent);
+   MOZ_ASSERT(aContent->IsElement());
+-  if (UniquePtr state = aContent->AsElement()->TakeSavedScrollState()) {
++  // clang 17; `auto` avoids the deduction entirely.
++  if (auto state = aContent->AsElement()->TakeSavedScrollState()) {
+     RestoreState(*state);
+   }
+ }
+@@ -7476,7 +7477,7 @@
+   if (!GetStateKey(mContent, key)) {
+     return;
+   }
+-  UniquePtr presState = NewPresState();
++  auto presState = NewPresState();
+   presState->scrollState() = state->mScrollPosition;
+   presState->allowScrollOriginDowngrade() = state->mAllowScrollOriginDowngrade;
+   presState->resolution() = state->mResolution;
+@@ -7490,7 +7491,7 @@
+   if (!GetStateKey(mContent, key)) {
+     return;
+   }
+-  UniquePtr state = aState->TakeState(key);
++  auto state = aState->TakeState(key);
+   if (!state || mDidHistoryRestore) {
+     return;
+   }
+--- a/layout/generic/WritingModes.h
++++ b/layout/generic/WritingModes.h
+@@ -483,7 +483,8 @@
+   }
+ 
+   inline StyleWritingMode ToStyleWritingMode() const {
+-    return StyleWritingMode(GetBits());
++    // (P0960) needs clang 16; the OHOS NDK clang 15 only supports brace form.
++    return StyleWritingMode{GetBits()};
+   }
+ 
+   /**
+--- a/layout/style/GeckoBindings.cpp
++++ b/layout/style/GeckoBindings.cpp
+@@ -1952,6 +1952,9 @@
+     return LogicalEdge::Start;
+   }();
+ 
++  // bindings in lambdas (P0914, complete in clang 16); copy into a plain
++  // local first.
++  const auto containingBlockSize = logicalCBSize;
+   nscoord result = [&]() {
+     // Offset to the desired anchor edge, from the containing block's start
+     // edge.
+@@ -1963,7 +1966,7 @@
+     }
+     // Need the offset from the end edge of the containing block.
+     const auto anchorOffsetFromEndEdge =
+-        logicalCBSize.Size(propAxis, wm) - anchorOffsetFromStartEdge;
++        containingBlockSize.Size(propAxis, wm) - anchorOffsetFromStartEdge;
+     return anchorOffsetFromEndEdge;
+   }();
+ 
+--- a/layout/style/TimelineManager.h
++++ b/layout/style/TimelineManager.h
+@@ -76,7 +76,7 @@
+       nsTHashMap<RefPtr<const nsAtom>, Timelines<TimelineType>>;
+   template <typename TimelineType>
+   using TimelineTargetsIter =
+-      TimelineManager::Timelines<TimelineType>::const_iterator;
++      typename TimelineManager::Timelines<TimelineType>::const_iterator;
+ 
+   struct TimelineScopeEntry {
+     RefPtr<const dom::Element> mElement;
+--- a/layout/style/typedom/CSSUnitValue.cpp
++++ b/layout/style/typedom/CSSUnitValue.cpp
+@@ -207,7 +207,10 @@
+ }
+ 
+ StyleUnitValue CSSUnitValue::ToStyleUnitValue() const {
+-  return StyleUnitValue(*mNumericType, mValue, StyleCssString(mUnit));
++  // (P0960) needs clang 16; brace form works everywhere (and requires an
++  // explicit cast — brace init bans narrowing, double -> float).
++  return StyleUnitValue{*mNumericType, static_cast<float>(mValue),
++                        StyleCssString(mUnit)};
+ }
+ 
+ const CSSUnitValue& CSSNumericValue::GetAsCSSUnitValue() const {
+--- a/layout/xul/nsXULPopupManager.cpp
++++ b/layout/xul/nsXULPopupManager.cpp
+@@ -1173,6 +1173,14 @@
+   }
+ }
+ 
++#ifdef __OHOS__
++// open Panel-type popups so the widget layer can suppress the OSK "show"
++// while a chrome panel owns keyboard interaction.
++extern "C" int32_t g_ohos_interactive_popup_open;
++// nsFocusManager 把焦点钉在面板文档上.
++extern "C" void* g_ohos_popup_doc;
++#endif
++
+ void nsXULPopupManager::ShowPopupCallback(Element* aPopup,
+                                           nsMenuPopupFrame* aPopupFrame,
+                                           bool aIsContextMenu,
+@@ -1219,6 +1227,18 @@
+   AddMenuChainItem(std::move(item));
+   NS_ENSURE_TRUE_VOID(weakFrame.IsAlive());
+ 
++#ifdef __OHOS__
++  // 弹出 (网页输入框自动聚焦抢按键). 仅计 Panel: Menu/Tooltip 打开时焦点
++  // 仍在原输入框 (如地址栏补全下拉), 抑制 OSK 会破坏输入. 与
++  // HidePopupCallback 的减计数一一配对.
++  if (popupType == PopupType::Panel) {
++    ++g_ohos_interactive_popup_open;
++    // 必须用 OwnerDoc(): XUL 文档节点上 GetUncomposedDoc() 返回 nullptr
++    // (IsInUncomposedDoc 节点标志未置), 指针比较会误判.
++    g_ohos_popup_doc = aPopup->OwnerDoc();
++  }
++#endif
++
+   RefPtr popup = &aPopupFrame->PopupElement();
+   popup->PopupOpened(aSelectFirstItem);
+ 
+@@ -1450,6 +1470,18 @@
+                          ePopupClosed);
+   NS_ENSURE_TRUE_VOID(weakFrame.IsAlive());
+ 
++#ifdef __OHOS__
++  // OSK 恢复正常行为).
++  if (aPopupType == PopupType::Panel) {
++    if (g_ohos_interactive_popup_open > 0) {
++      --g_ohos_interactive_popup_open;
++    }
++    if (g_ohos_interactive_popup_open == 0) {
++      g_ohos_popup_doc = nullptr;
++    }
++  }
++#endif
++
+   // send the popuphidden event synchronously. This event has no default
+   // behaviour.
+   nsEventStatus status = nsEventStatus_eIgnore;
+--- a/js/src/builtin/intl/Locale.cpp
++++ b/js/src/builtin/intl/Locale.cpp
+@@ -1002,14 +1002,15 @@
+ 
+   mozilla::Maybe<IndexAndLength> script{};
+   if (scriptIndex) {
+-    script.emplace(scriptIndex, ScriptLength);
++    // parenthesized placement-new, which fails for aggregates on clang 15.
++    script.emplace(IndexAndLength{scriptIndex, ScriptLength});
+     MOZ_ASSERT(mozilla::intl::IsStructurallyValidScriptTag(
+         baseName.subspan(script->index, script->length)));
+   }
+ 
+   mozilla::Maybe<IndexAndLength> region{};
+   if (regionIndex) {
+-    region.emplace(regionIndex, regionLength);
++    region.emplace(IndexAndLength{regionIndex, regionLength});
+     MOZ_ASSERT(mozilla::intl::IsStructurallyValidRegionTag(
+         baseName.subspan(region->index, region->length)));
+   }
+--- a/js/src/builtin/intl/NumberFormat.cpp
++++ b/js/src/builtin/intl/NumberFormat.cpp
+@@ -297,8 +297,13 @@
+   const auto* first = std::begin(simpleMeasureUnits);
+   const auto* last = std::end(simpleMeasureUnits);
+ 
+-  const auto* it =
+-      std::ranges::lower_bound(first, last, unitIdentifier, comp, proj);
++  // std::ranges::lower_bound; replicate ranges::lower_bound(first, last,
++  // value, comp, proj) with the iterator-based std::lower_bound.
++  const auto* it = std::lower_bound(
++      first, last, unitIdentifier,
++      [&comp, &proj](const auto& aElement, const auto& bValue) {
++        return comp(proj(aElement), bValue);
++      });
+   if (it == last || (unitIdentifier != it->name)) {
+     return mozilla::Nothing();
+   }
+--- a/js/src/builtin/intl/Packed.h
++++ b/js/src/builtin/intl/Packed.h
+@@ -160,8 +160,9 @@
+  */
+ template <detail::FieldOrUnsigned FieldOrRepresentation, auto First, auto Last>
+ struct EnumField {
++  // for this dependent name (P0634 relaxation incomplete for this case).
+   using Representation =
+-      detail::RepresentationSelector<FieldOrRepresentation>::Type;
++      typename detail::RepresentationSelector<FieldOrRepresentation>::Type;
+ 
+   static_assert(std::is_same_v<decltype(First), decltype(Last)>,
+                 "First and Last have the same type");
+@@ -231,7 +232,7 @@
+ template <detail::FieldOrUnsigned FieldOrRepresentation, auto First, auto Last>
+ struct OptionalEnumField {
+   using Representation =
+-      detail::RepresentationSelector<FieldOrRepresentation>::Type;
++      typename detail::RepresentationSelector<FieldOrRepresentation>::Type;
+ 
+   static_assert(std::is_same_v<decltype(First), decltype(Last)>,
+                 "First and Last have the same type");
+@@ -300,7 +301,7 @@
+ template <detail::FieldOrUnsigned FieldOrRepresentation>
+ struct BooleanField {
+   using Representation =
+-      detail::RepresentationSelector<FieldOrRepresentation>::Type;
++      typename detail::RepresentationSelector<FieldOrRepresentation>::Type;
+ 
+   static constexpr auto FirstValue = uint32_t(false);
+   static constexpr auto LastValue = uint32_t(true);
+@@ -350,7 +351,7 @@
+ template <detail::FieldOrUnsigned FieldOrRepresentation>
+ struct OptionalBooleanField {
+   using Representation =
+-      detail::RepresentationSelector<FieldOrRepresentation>::Type;
++      typename detail::RepresentationSelector<FieldOrRepresentation>::Type;
+ 
+   static constexpr auto FirstValue = uint32_t(false);
+   static constexpr auto LastValue = uint32_t(true);
+@@ -412,7 +413,7 @@
+           auto First, auto Last>
+ struct RangeField {
+   using Representation =
+-      detail::RepresentationSelector<FieldOrRepresentation>::Type;
++      typename detail::RepresentationSelector<FieldOrRepresentation>::Type;
+ 
+   static_assert(std::is_same_v<decltype(First), decltype(Last)>);
+   static_assert(First < Last);
+@@ -471,9 +472,9 @@
+ template <detail::FieldOrUnsigned FieldOrRepresentation, auto List>
+ struct ListField {
+   using Representation =
+-      detail::RepresentationSelector<FieldOrRepresentation>::Type;
++      typename detail::RepresentationSelector<FieldOrRepresentation>::Type;
+ 
+-  using Type = decltype(List)::value_type;
++  using Type = typename decltype(List)::value_type;
+ 
+   static constexpr auto ValueRange = std::size(List);
+ 
+--- a/js/src/gc/BufferAllocator.cpp
++++ b/js/src/gc/BufferAllocator.cpp
+@@ -2952,7 +2952,8 @@
+ }
+ 
+ template <typename D, size_t S, size_t G>
+-AllocSpace<D, S, G>::SweepResult AllocSpace<D, S, G>::sweep(
++// dependent return type.
++typename AllocSpace<D, S, G>::SweepResult AllocSpace<D, S, G>::sweep(
+     FreeLists& freeLists, SweepKind sweepKind, bool mayBeUnchanged,
+     bool shouldDecommit) {
+   SweepResult result;
+--- a/js/src/gc/Sweeping.cpp
++++ b/js/src/gc/Sweeping.cpp
+@@ -1648,7 +1648,9 @@
+           return true;
+         }
+ 
+-        return immediateCaches->emplaceBack(cache, zone);
++        // to a parenthesized placement-new, which fails for aggregates on
++        // clang 15 (P0960). Brace-initialize the aggregate explicitly.
++        return immediateCaches->emplaceBack(WeakCacheToSweep{cache, zone});
+       });
+ 
+   if (!ok) {
+--- a/js/src/irregexp/imported/regexp-bytecode-generator.cc
++++ b/js/src/irregexp/imported/regexp-bytecode-generator.cc
+@@ -139,8 +139,9 @@
+ auto BytecodeWriter::GetCheckedBasicOperandValue(T value) {
+   static_assert(OperandTypeTraits<OperandType>::kIsBasic);
+   using Traits = OperandTypeTraits<OperandType>;
+-  using EnumOrCType = Traits::kCType;
+-  using CType = get_underlying_or_self<EnumOrCType>::type;
++  // dependent names.
++  using EnumOrCType = typename Traits::kCType;
++  using CType = typename get_underlying_or_self<EnumOrCType>::type;
+   if constexpr (std::is_enum_v<EnumOrCType>) {
+     static_assert(std::is_same_v<T, EnumOrCType>);
+   } else {
+--- a/js/src/irregexp/imported/regexp-bytecodes-inl.h
++++ b/js/src/irregexp/imported/regexp-bytecodes-inl.h
+@@ -101,6 +101,14 @@
+   return result;
+ }
+ 
++// from a discarded if-constexpr branch (C++20 defect fixed later), so an
++// instantiation of SplitNames<0> must exist with a trivially-constant body —
++// the primary template body is not usable for the empty case.
++template <>
++consteval std::array<std::string_view, 0> SplitNames<0>(const char*) {
++  return {};
++}
++
+ // Calculates packed offsets for each Bytecode operand.
+ // All operands are aligned to their own size.
+ template <BytecodeOperandType... operand_types>
+@@ -158,7 +166,13 @@
+   struct BytecodeOperandNames<Bytecode::k##CamelName> {                   \
+     enum Operand { UNPAREN(OpNames) };                                    \
+     static constexpr size_t kCount = detail::CountOf<UNPAREN(OpNames)>(); \
+-    static constexpr auto kNames = detail::SplitNames<kCount>(#OpNames);  \
++    static constexpr auto kNames = [] {                                   \
++      if constexpr (kCount == 0) {                                        \
++        return std::array<std::string_view, 0>{};                         \
++      } else {                                                            \
++        return detail::SplitNames<kCount>(#OpNames);                      \
++      }                                                                   \
++    }();                                                                  \
+     static constexpr std::string_view Name(Operand op) {                  \
+       return kNames[static_cast<size_t>(op)];                             \
+     }                                                                     \
+@@ -170,18 +184,21 @@
+ class BytecodeOperandsBase : public BytecodeOperandNames<bc> {
+  public:
+   static constexpr Bytecode kBytecode = bc;
+-  using Operand = BytecodeOperandNames<bc>::Operand;
++  using Operand = typename BytecodeOperandNames<bc>::Operand;
+   using Traits = BytecodeOperandsTraits<OpTypes...>;
+   static constexpr int kCount = Traits::kOperandCount;
+   static constexpr int kTotalSize = Traits::kSize;
+-  static consteval int Index(Operand op) { return static_cast<uint8_t>(op); }
+-  static consteval int Size(Operand op) {
++  // consteval functions used as value arguments ("cannot take address of
++  // consteval function outside of an immediate invocation", P1937 gaps);
++  // constexpr provides the same compile-time evaluation at all use sites.
++  static constexpr int Index(Operand op) { return static_cast<uint8_t>(op); }
++  static constexpr int Size(Operand op) {
+     return Traits::kOperandSizes[Index(op)];
+   }
+-  static consteval int Offset(Operand op) {
++  static constexpr int Offset(Operand op) {
+     return Traits::kOperandOffsets[Index(op)];
+   }
+-  static consteval BytecodeOperandType Type(Operand op) {
++  static constexpr BytecodeOperandType Type(Operand op) {
+     return Traits::kOperandTypes[Index(op)];
+   }
+ 
+@@ -190,7 +207,7 @@
+   }
+ 
+   // Returns a tuple of all operands.
+-  static consteval auto GetOperandsTuple() {
++  static constexpr auto GetOperandsTuple() {
+     return []<size_t... Is>(std::index_sequence<Is...>) {
+       return std::tuple_cat([]<size_t I>() {
+         constexpr auto id = static_cast<Operand>(I);
+@@ -245,7 +262,7 @@
+     DCHECK_EQ(Bytecodes::FromPtr(pc), bc);
+     constexpr BytecodeOperandType OperandType = Type(op);
+     constexpr int offset = Offset(op);
+-    using CType = OperandTypeTraits<OperandType>::kCType;
++    using CType = typename OperandTypeTraits<OperandType>::kCType;
+     DCHECK(IsAligned(offset, sizeof(CType)));
+     return *reinterpret_cast<const CType*>(pc + offset);
+   }
+--- a/js/src/jit/BaselineCacheIRCompiler.cpp
++++ b/js/src/jit/BaselineCacheIRCompiler.cpp
+@@ -3153,8 +3153,10 @@
+                                                  uint32_t thisShapeOffset,
+                                                  uint32_t siteOffset) {
+   MOZ_ASSERT(createThisData_.isNothing());
+-  createThisData_.emplace(numFixedSlots, numDynamicSlots, allocKind,
+-                          thisShapeOffset, siteOffset);
++  // placement-new, which fails for aggregates on clang 15 (P0960).
++  createThisData_.emplace(CreateThisData{numFixedSlots, numDynamicSlots,
++                                         allocKind, thisShapeOffset,
++                                         siteOffset});
+   return true;
+ }
+ 
+--- a/js/src/jit/GeneratorResumeAnalysis.cpp
++++ b/js/src/jit/GeneratorResumeAnalysis.cpp
+@@ -69,12 +69,16 @@
+       if (!addEntries(loop.firstEntry, &entries)) {
+         return false;
+       }
+-      if (!loopDispatches_.emplaceBack(loop.loopHeadOffset, entries)) {
++      // a parenthesized placement-new, which fails for aggregates on
++      // clang 15 (P0960).
++      if (!loopDispatches_.emplaceBack(
++              LoopDispatch{loop.loopHeadOffset, entries})) {
+         return false;
+       }
+ 
+       // Add a pending InnerLoop entry for the outer dispatch.
+-      ResumeIndexRange range(loop.firstResumeIndex, numAfterYields_);
++      // (P0960) needs clang 16; brace form works everywhere.
++      ResumeIndexRange range{loop.firstResumeIndex, numAfterYields_};
+       if (!pendingEntries.append(
+               DispatchEntry::InnerLoop(loop.loopHeadOffset, range))) {
+         return false;
+--- a/js/src/vm/TypedArrayObject-inl.h
++++ b/js/src/vm/TypedArrayObject-inl.h
+@@ -39,7 +39,11 @@
+ // fall back to MOZ_CRASH.
+ //
+ // https://cplusplus.github.io/CWG/issues/2518.html
+-#if defined(__clang__)
++// OpenHarmony port: upstream treats all clang as CWG2518-capable, but that
++// support landed in clang 17; the OHOS NDK clang 15 mis-evaluates the
++// dependent static_assert in unevaluated contexts (same root cause as the
++// nsThreadUtils.h trap). Gate on clang >= 17.
++#if defined(__clang__) && __clang_major__ >= 17
+ #  define STATIC_ASSERT_IN_UNEVALUATED_CONTEXT 1
+ #elif MOZ_IS_GCC
+ #  if MOZ_GCC_VERSION_AT_LEAST(13, 1, 0)
+--- a/toolkit/components/extensions/WebExtensionPolicy.cpp
++++ b/toolkit/components/extensions/WebExtensionPolicy.cpp
+@@ -1078,9 +1078,11 @@
+         // is matching a content script in addition to log the deprecation
+         // warning in the webconsole.
+         glean::extensions::match_moz_extension_document.Record(
+-            Some(glean::extensions::MatchMozExtensionDocumentExtra(
++            // initialization (P0960) needs clang 16; brace form works
++            // everywhere.
++            Some(glean::extensions::MatchMozExtensionDocumentExtra{
+                 Some(nsAtomCString(mExtension->Id()).get()),
+-                Some(aDoc.value().IsTopLevel()), Some(!allowed))));
++                Some(aDoc.value().IsTopLevel()), Some(!allowed)}));
+       }
+     }
+ 

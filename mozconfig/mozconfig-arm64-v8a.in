@@ -1,0 +1,73 @@
+# mozconfig for OpenHarmony arm64 (aarch64-linux-ohos)
+#
+# Rendered by scripts/env.sh into build/cross/mozconfig-arm64-v8a with the real
+# SDK, prefix and source paths substituted.  Do not edit the rendered copy.
+
+. $topsrcdir/browser/config/mozconfig
+
+# ---- target ----
+ac_add_options --target=aarch64-linux-ohos
+
+# ---- toolkit and rendering ----
+# cairo-gtk3 is the only toolkit on OpenHarmony; the X11/Wayland probes are
+# skipped under __OHOS__ by the build-system patch.
+ac_add_options --enable-default-toolkit=cairo-gtk3
+ac_add_options --without-wasm-sandboxed-libraries
+
+# ---- trimmed feature set ----
+# The profiler's rust bindings fail to parse a dependent static_assert in
+# nsThreadUtils.h with the NDK clang, and the profiler is not useful here.
+ac_add_options --disable-profiling
+ac_add_options --disable-crashreporter
+ac_add_options --disable-updater
+ac_add_options --disable-tests
+ac_add_options --disable-webrtc
+# No PulseAudio/ALSA on OpenHarmony: the Linux default audio backend list
+# includes pulseaudio and would require libpulse through pkg-config.
+ac_add_options --enable-audio-backends=ohaudio
+ac_add_options --disable-alsa
+ac_add_options --disable-strip
+ac_add_options --allow-addon-sideload
+
+# ---- platform switches: no X11/Wayland/D-Bus/ALSA ----
+ac_add_options --disable-dbus
+ac_add_options --disable-necko-wifi
+ac_add_options --disable-parental-controls
+
+# ---- bundled libraries ----
+# The OpenHarmony sysroot has no jpeg/png/zlib/ffi, so the in-tree copies are
+# used for all of them.
+ac_add_options --without-sysroot
+ac_add_options --without-system-icu
+ac_add_options --without-system-jpeg
+ac_add_options --without-system-zlib
+ac_add_options --without-system-png
+ac_add_options --without-system-ffi
+# jemalloc's malloc ends up in libxul.so while free does not (only je_free
+# is exported), which corrupts the heap; use the system allocator instead.
+ac_add_options --disable-jemalloc
+ac_add_options --enable-release
+ac_add_options --enable-official-branding
+ac_add_options --with-unsigned-addon-scopes=app,system
+
+# ---- compiler and environment ----
+export CC=@CC@
+export CXX=@CXX@
+# Host tools (nsinstall, pathsub, ...) run on the build machine and must use
+# the host compiler; the cross compiler would look for musl headers that the
+# cross sysroot does not lay out the way it expects.
+export HOST_CC=@HOST_CC@
+export HOST_CXX=@HOST_CXX@
+export FF_INSTALL=@PREFIX@
+export CFLAGS="-DOHOS_PLATFORM -D__OHOS__=1 --target=aarch64-linux-ohos -fPIC -fno-emulated-tls -I${FF_INSTALL}/include -I${FF_INSTALL}/include/freetype2 -I${FF_INSTALL}/include/fontconfig -I${FF_INSTALL}/include/cairo -I${FF_INSTALL}/include/pango-1.0 -I${FF_INSTALL}/include/harfbuzz -I${FF_INSTALL}/include/glib-2.0 -I${FF_INSTALL}/lib/glib-2.0/include"
+export CXXFLAGS="${CFLAGS} -I@ROOT@/host-include"
+export LDFLAGS="--target=aarch64-linux-ohos -L${FF_INSTALL}/lib -Wl,-rpath-link,${FF_INSTALL}/lib -ltime_service_ndk"
+
+export BUILD_OFFICIAL=1
+export MOZILLA_OFFICIAL=1
+export MOZ_APP_REMOTINGNAME=firefox
+export MOZ_UPDATE_CHANNEL=release
+
+mk_add_options BUILD_OFFICIAL=1
+mk_add_options MOZILLA_OFFICIAL=1
+mk_add_options MOZ_OBJDIR=@TOPSRCDIR@/objdir-arm64

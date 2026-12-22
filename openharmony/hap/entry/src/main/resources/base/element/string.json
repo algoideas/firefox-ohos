@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "Firefox OpenHarmony port — entry module"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "Firefox browser shell on OpenHarmony"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "Firefox"
+    }
+  ]
+}

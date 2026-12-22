@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Firefox for OpenHarmony <dev@firefox-ohos.invalid>
+Date: Thu, 1 Jan 2026 00:00:00 +0000
+Subject: [PATCH] libpng: export the public API with default visibility
+
+libpng is normally built as a meson subproject under freetype, which
+sets gnu_symbol_visibility to "hidden".  The PNG_EXPORT macro chain does
+not add a visibility attribute on its own, so the inherited
+-fvisibility=hidden would hide every png_* public symbol and break all
+downstream consumers (cairo, gdk-pixbuf, ...).  Force default visibility
+on the public API.
+
+---
+ 1 file changed, 11 insertions(+), 1 deletions(-)
+
+diff --git a/libpng/pngconf.h b/libpng/pngconf.h
+--- a/libpng/pngconf.h
++++ b/libpng/pngconf.h
+@@ -170,7 +170,17 @@
+ #  endif
+ 
+ #  ifndef PNG_IMPEXP
+-#    define PNG_IMPEXP
++   /* OpenHarmony cross-build: libpng is often built as a subproject under
++    * freetype, which sets gnu_symbol_visibility:'hidden'. libpng's
++    * PNG_EXPORT macro chain does not add __attribute__((visibility("default")))
++    * on its own, so the inherited -fvisibility=hidden would hide every
++    * png_* public symbol and break all downstream consumers (cairo,
++    * gdk-pixbuf, ...). Force default visibility on the public API here. */
++#    if defined(__GNUC__) && __GNUC__ >= 4
++#      define PNG_IMPEXP __attribute__((visibility("default")))
++#    else
++#      define PNG_IMPEXP
++#    endif
+ #  endif
+ #endif
+ 
+
+-- 
+2.39.0

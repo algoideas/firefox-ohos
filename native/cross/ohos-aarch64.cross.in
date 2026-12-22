@@ -1,0 +1,31 @@
+# meson cross file for aarch64-linux-ohos
+#
+# Rendered by scripts/env.sh into build/cross/ohos-aarch64.cross, with the
+# placeholders below replaced by absolute paths, then passed to every meson
+# setup with --cross-file.
+#
+# Every list stays on one line on purpose: meson reads machine files with
+# configparser, which treats a line starting with "[" as a section header, so
+# a closing bracket on its own line would break parsing.
+
+[binaries]
+c          = '@OHOS_SDK@/llvm/bin/aarch64-unknown-linux-ohos-clang'
+cpp        = '@OHOS_SDK@/llvm/bin/aarch64-unknown-linux-ohos-clang++'
+ar         = '@OHOS_SDK@/llvm/bin/llvm-ar'
+nm         = '@OHOS_SDK@/llvm/bin/llvm-nm'
+ranlib     = '@OHOS_SDK@/llvm/bin/llvm-ranlib'
+strip      = '@OHOS_SDK@/llvm/bin/llvm-strip'
+ld         = '@OHOS_SDK@/llvm/bin/ld.lld'
+pkg-config = '@PKG_CONFIG@'
+
+[built-in options]
+c_args = ['-DOHOS_PLATFORM', '-D__OHOS__=1', '-D_DEFAULT_SOURCE', '-D_BSD_SOURCE', '--target=aarch64-linux-ohos', '-fPIC', '--sysroot=@SYSROOT@', '-O2', '-g', '-I@PREFIX@/include', '-I@PREFIX@/include/pixman-1', '-I@PREFIX@/include/freetype2', '-I@PREFIX@/include/harfbuzz', '-I@PREFIX@/include/libpng18', '-I@PREFIX@/include/glib-2.0', '-I@PREFIX@/lib/glib-2.0/include', '-I@PREFIX@/include/cairo', '-I@PREFIX@/include/fribidi', '-I@PREFIX@/include/pango-1.0', '-I@PREFIX@/include/gdk-pixbuf-2.0', '-I@PREFIX@/include/epoxy', '-I@PREFIX@/include/graphene-1.0', '-I@PREFIX@/lib/graphene-1.0/include']
+cpp_args = ['-DOHOS_PLATFORM', '-D__OHOS__=1', '-D_DEFAULT_SOURCE', '-D_BSD_SOURCE', '--target=aarch64-linux-ohos', '-fPIC', '--sysroot=@SYSROOT@', '-O2', '-g', '-I@PREFIX@/include', '-I@PREFIX@/include/pixman-1', '-I@PREFIX@/include/freetype2', '-I@PREFIX@/include/harfbuzz', '-I@PREFIX@/include/libpng18', '-I@PREFIX@/include/glib-2.0', '-I@PREFIX@/lib/glib-2.0/include', '-I@PREFIX@/include/cairo', '-I@PREFIX@/include/fribidi', '-I@PREFIX@/include/pango-1.0', '-I@PREFIX@/include/gdk-pixbuf-2.0', '-I@PREFIX@/include/epoxy', '-I@PREFIX@/include/graphene-1.0', '-I@PREFIX@/lib/graphene-1.0/include']
+c_link_args = ['--target=aarch64-linux-ohos', '--sysroot=@SYSROOT@', '-L@PREFIX@/lib', '-Wl,-rpath-link,@PREFIX@/lib', '-Wl,-rpath-link,@SYSROOT@/usr/lib/aarch64-linux-ohos']
+cpp_link_args = ['--target=aarch64-linux-ohos', '--sysroot=@SYSROOT@', '-L@PREFIX@/lib', '-Wl,-rpath-link,@PREFIX@/lib', '-Wl,-rpath-link,@SYSROOT@/usr/lib/aarch64-linux-ohos']
+
+[host_machine]
+system     = 'ohos'
+cpu_family = 'aarch64'
+cpu        = 'aarch64'
+endian     = 'little'

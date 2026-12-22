@@ -1,0 +1,59 @@
+// OpenHarmony: the NDK libc++ removed the <source_location> header even
+// though its <version> advertises __cpp_lib_source_location.
+// xpcom/base/ClearOnShutdown.h uses std::source_location throughout, so
+// provide a minimal, faithful shim.
+//
+// This mirrors libc++ 15's own implementation: clang's
+// __builtin_source_location() yields a pointer to the implementation struct
+// below (field layout is ABI-fixed by the builtin, do not reorder).
+#ifndef OHOS_SOURCE_LOCATION_SHIM
+#define OHOS_SOURCE_LOCATION_SHIM
+
+#include <cstdint>
+
+namespace std {
+
+struct source_location {
+ private:
+  // The layout AND field names are mandated by the compiler's
+  // __builtin_source_location() support (_M_-prefixed names are required,
+  // matching the GCC/Clang shared ABI contract).
+  struct __impl {
+    const char* _M_file_name;
+    const char* _M_function_name;
+    std::uint32_t _M_line;
+    std::uint32_t _M_column;
+  };
+
+ public:
+  constexpr source_location() : __impl_(nullptr) {}
+  constexpr source_location(const source_location&) = default;
+  constexpr source_location& operator=(const source_location&) = default;
+
+  static constexpr source_location current(
+      __impl const* __p = __builtin_source_location()) noexcept {
+    source_location __loc;
+    __loc.__impl_ = __p;
+    return __loc;
+  }
+
+  constexpr std::uint32_t line() const noexcept {
+    return __impl_ ? __impl_->_M_line : 0;
+  }
+  constexpr std::uint32_t column() const noexcept {
+    return __impl_ ? __impl_->_M_column : 0;
+  }
+  constexpr const char* file_name() const noexcept {
+    return __impl_ ? __impl_->_M_file_name : "";
+  }
+  constexpr const char* function_name() const noexcept {
+    return __impl_ ? __impl_->_M_function_name : "";
+  }
+
+ private:
+  const __impl* __impl_;
+};
+
+}  // namespace std
+
+#endif  // OHOS_SOURCE_LOCATION_SHIM

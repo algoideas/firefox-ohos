@@ -1,0 +1,12 @@
+{
+  "license": "",
+  "devDependencies": {},
+  "author": "mozilla-ohos port",
+  "name": "entry",
+  "description": "Firefox OpenHarmony port — entry module (UI shell + Gecko NAPI glue)",
+  "main": "",
+  "version": "158.0.0",
+  "dependencies": {
+    "libffxbridge": "file:./src/main/cpp/types/libffxbridge"
+  }
+}

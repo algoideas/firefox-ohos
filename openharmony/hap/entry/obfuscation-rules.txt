@@ -1,0 +1,2 @@
+# Keep browser navigation symbols; allow minification of logging.
+-keep class com.ohos.firefox158.** { *; }
