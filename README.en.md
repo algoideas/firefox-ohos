@@ -18,15 +18,42 @@ hdc install build/dist/Firefox-158.0.hap
 
 ## Contents
 
-1. [Layout](#layout)
-2. [Build requirements](#build-requirements)
-3. [Quick start](#quick-start)
-4. [Dependencies](#dependencies)
-5. [Build pipeline](#build-pipeline)
-6. [Patches](#patches)
-7. [Output](#output)
-8. [Troubleshooting](#troubleshooting)
-9. [Licensing](#licensing)
+1. [Screenshots](#screenshots)
+2. [Layout](#layout)
+3. [Build requirements](#build-requirements)
+4. [Quick start](#quick-start)
+5. [Dependencies](#dependencies)
+6. [Build pipeline](#build-pipeline)
+7. [Patches](#patches)
+8. [Output](#output)
+9. [Troubleshooting](#troubleshooting)
+10. [Licensing](#licensing)
+
+---
+
+## Screenshots
+
+All screenshots were taken on a real OpenHarmony device.
+
+### Home page
+
+![Home page](docs/images/homepage.jpeg)
+
+### Menu
+
+![Menu](docs/images/menu.jpeg)
+
+### Settings
+
+![Settings](docs/images/settings.jpeg)
+
+### About
+
+![About](docs/images/about.jpeg)
+
+### Maximized window
+
+![Maximized window](docs/images/maximized.jpeg)
 
 ---
 
@@ -58,6 +85,7 @@ firefox-ohos/
 │   ├── patches/firefox/        engine patches (applied with -p1)
 │   ├── patches/deps/           dependency patches (applied with -p2)
 │   └── hap/                    HAP project (ArkTS UI + native bridge)
+├── docs/images/                application screenshots
 ├── licenses/                   licence text of every component
 └── build/                      all build output (created on demand)
 ```
