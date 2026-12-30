@@ -1,3 +1,19 @@
+/*
+ * Firefox native bridge — NAPI module skeleton.
+ *
+ * libffxbridge.so is loaded by XComponent(libraryname='ffx'). Its NAPI
+ * module registers XComponent lifecycle callbacks and exports the ArkTS-facing
+ * control surface (loadUrl/goBack/goForward/reload/stop/...).
+ *
+ * MVP wiring:
+ *   - isLoaded() / getXComponentId(): bridge readiness queries
+ *   - loadUrl(url): forwards to firefox_bridge_load_url (stub until Gecko up)
+ *   - goBack/goForward/reload/stop: navigation stubs
+ *
+ * The Gecko/XPCOM integration (starting the GTK main loop, bootstrapping
+ * libxul.so, driving nsIWebNavigation) is implemented in firefox_bridge.cpp
+ * and kept out of the NAPI layer for testability.
+ */
 
 #include <hilog/log.h>
 #include <ace/xcomponent/native_interface_xcomponent.h>
@@ -13,6 +29,7 @@
 
 namespace {
 
+// ---- Bridge state (single-instance for MVP) ----
 atomic_int g_loaded = 0;
 char g_xcomp_id[OH_XCOMPONENT_ID_LEN_MAX + 1] = {0};
 
@@ -33,6 +50,7 @@ void OnSurfaceCreated(OH_NativeXComponent *component, void *window) {
     }
     char id[OH_XCOMPONENT_ID_LEN_MAX + 1] = {0};
     if (IsSecondaryComponent(component, id, sizeof(id))) {
+        // 多 Surface 阶段 2：子窗口 XComponent → 绑定到等待中的 Gecko toplevel
         uint64_t w = 0, h = 0;
         OH_NativeXComponent_GetXComponentSize(component, window, &w, &h);
         OH_LOG_INFO(LOG_APP, "OnSurfaceCreated sub id=%{public}s %{public}llux%{public}llu",
@@ -84,6 +102,7 @@ void DispatchTouchEvent(OH_NativeXComponent *component, void *window) {
     firefox_bridge_dispatch_touch_event(component, window);
 }
 
+// BUG-037 物理键: ArkTS onKeyEvent 对本窗口从不触发 (焦点已确认落在
 // XComponent, AceFocus onFocus; IME 会话也排除), 改走原生键事件回调 ——
 // 与触摸/鼠标回调同构, 签名 callback(component, window)。
 void DispatchKeyEvent(OH_NativeXComponent *component, void *window) {
@@ -106,6 +125,7 @@ void DispatchMouseEvent(OH_NativeXComponent *component, void *window) {
 }
 
 // ---- 窗口焦点 (ArkTS windowFocusChange → bridge → GDK dismiss popups) ----
+// BUG-158-33: 点击窗口外 (桌面/他窗) 使本窗口失焦时, GTK 侧收不到
 // focus-out, 打开的菜单永远留在屏幕上 (且错位在窗口左上角, 吞掉
 // 输入框区域的点击 → 软键盘不弹)。失焦 → 关菜单。
 napi_value OnWindowFocusChanged(napi_env env, napi_callback_info info) {
@@ -176,6 +196,7 @@ void DispatchHoverEvent(OH_NativeXComponent *component, bool isHover) {
 static OH_NativeXComponent_Callback g_xcomp_cb;
 static OH_NativeXComponent_MouseEvent_Callback g_mouse_cb;
 
+// ---- 多 Surface 阶段 2: 子窗口 surfaceId 绑定 ----
 napi_value BindSubSurface(napi_env env, napi_callback_info info) {
     size_t argc = 3;
     napi_value args[3] = {nullptr, nullptr, nullptr};
@@ -196,6 +217,7 @@ napi_value BindSubSurface(napi_env env, napi_callback_info info) {
     return undef;
 }
 
+// ---- 多 Surface 阶段 3/4c: 子窗口触摸注入（ArkTS onTouch, 带 surfaceId） ----
 napi_value InjectSubTouch(napi_env env, napi_callback_info info) {
     size_t argc = 4;
     napi_value args[4] = {nullptr, nullptr, nullptr, nullptr};
@@ -250,6 +272,7 @@ napi_value InjectSubMouse(napi_env env, napi_callback_info info) {
     return undef;
 }
 
+// ---- 多 Surface 阶段 3/4c: 子窗口 surface 尺寸变化（带 surfaceId） ----
 napi_value ResizeSubSurface(napi_env env, napi_callback_info info) {
     size_t argc = 3;
     napi_value args[3] = {nullptr, nullptr, nullptr};
@@ -268,6 +291,7 @@ napi_value ResizeSubSurface(napi_env env, napi_callback_info info) {
     return undef;
 }
 
+// ---- 多 Surface 阶段 4c: 子窗口销毁时清理映射 ----
 napi_value UnbindSubSurface(napi_env env, napi_callback_info info) {
     size_t argc = 1;
     napi_value args[1] = {nullptr};
@@ -283,6 +307,7 @@ napi_value UnbindSubSurface(napi_env env, napi_callback_info info) {
     return undef;
 }
 
+// ---- 多 Surface 阶段 4b: 子窗口硬件键注入（ArkTS onKeyEvent） ----
 napi_value InjectSubKey(napi_env env, napi_callback_info info) {
     size_t argc = 4;
     napi_value args[4] = {nullptr, nullptr, nullptr, nullptr};
@@ -311,6 +336,7 @@ napi_value InjectSubKey(napi_env env, napi_callback_info info) {
     return undef;
 }
 
+// ---- 多 Surface 阶段 6: 子窗口标题栏关闭按钮 ----
 napi_value CloseSubSurface(napi_env env, napi_callback_info info) {
     size_t argc = 1;
     napi_value args[1] = {nullptr};
@@ -352,6 +378,25 @@ napi_value LoadUrl(napi_env env, napi_callback_info info) {
     napi_get_value_string_utf8(env, args[0], url, sizeof(url), &url_len);
     OH_LOG_INFO(LOG_APP, "LoadUrl len=%{public}zu", url_len);
     firefox_bridge_load_url(url);
+    napi_value undef = nullptr;
+    napi_get_undefined(env, &undef);
+    return undef;
+}
+
+napi_value OpenUrlNewTab(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc < 1) {
+        napi_throw_type_error(env, nullptr,
+                              "openUrlNewTab requires (url: string)");
+        return nullptr;
+    }
+    char url[2048] = {0};
+    size_t url_len = 0;
+    napi_get_value_string_utf8(env, args[0], url, sizeof(url), &url_len);
+    OH_LOG_INFO(LOG_APP, "OpenUrlNewTab len=%{public}zu", url_len);
+    firefox_bridge_open_url_new_tab(url);
     napi_value undef = nullptr;
     napi_get_undefined(env, &undef);
     return undef;
@@ -416,6 +461,22 @@ napi_value SetStartupUrl(napi_env env, napi_callback_info info) {
     napi_get_value_string_utf8(env, args[0], url, sizeof(url), &url_len);
     OH_LOG_INFO(LOG_APP, "SetStartupUrl len=%{public}zu", url_len);
     firefox_bridge_set_startup_url(url);
+    napi_value undef = nullptr;
+    napi_get_undefined(env, &undef);
+    return undef;
+}
+
+napi_value SetPhoneMode(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2] = {nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    bool enabled = false;
+    double dpr = 1.0;
+    if (argc >= 1) napi_get_value_bool(env, args[0], &enabled);
+    if (argc >= 2) napi_get_value_double(env, args[1], &dpr);
+    OH_LOG_INFO(LOG_APP, "SetPhoneMode enabled=%{public}d dpr=%{public}.2f",
+                enabled ? 1 : 0, dpr);
+    firefox_bridge_set_phone_mode(enabled, (float)dpr);
     napi_value undef = nullptr;
     napi_get_undefined(env, &undef);
     return undef;
@@ -518,6 +579,7 @@ napi_value NotifyLayoutSize(napi_env env, napi_callback_info info) {
     return undef;
 }
 
+// BUG-158-28: 文件选择桥 —— 注册 ArkTS 处理器 (napi 线程安全函数)。
 // 与 shell_napi.cpp 的壳实现同名同签名; 本文件为完整桥接层实际生效版本。
 napi_value SetFilePickerHandler(napi_env env, napi_callback_info info) {
     size_t argc = 1;
@@ -531,6 +593,7 @@ napi_value SetFilePickerHandler(napi_env env, napi_callback_info info) {
     return undef;
 }
 
+// BUG-158-28: ArkTS DocumentViewPicker 选择完成回传 (id, ok, paths)
 napi_value ResolveFilePicker(napi_env env, napi_callback_info info) {
     size_t argc = 3;
     napi_value argv[3] = {nullptr, nullptr, nullptr};
@@ -545,6 +608,49 @@ napi_value ResolveFilePicker(napi_env env, napi_callback_info info) {
                                    nullptr);
     }
     firefox_bridge_filepicker_resolve(id, ok ? 1 : 0, paths);
+    napi_value undef = nullptr;
+    napi_get_undefined(env, &undef);
+    return undef;
+}
+
+napi_value GetPhoneUiState(napi_env env, napi_callback_info /*info*/) {
+    int tab_count = 1;
+    bool secure = false;
+    int zoom_percent = 100;
+    firefox_bridge_get_phone_ui_state(&tab_count, &secure, &zoom_percent);
+    napi_value obj = nullptr;
+    napi_create_object(env, &obj);
+    napi_value v = nullptr;
+    napi_create_int32(env, tab_count, &v);
+    napi_set_named_property(env, obj, "tabCount", v);
+    napi_create_double(env, zoom_percent, &v);
+    napi_set_named_property(env, obj, "zoomPercent", v);
+    napi_get_boolean(env, secure, &v);
+    napi_set_named_property(env, obj, "secure", v);
+    return obj;
+}
+
+napi_value SetZoom(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    double zoom = -1.0;
+    if (argc >= 1) napi_get_value_double(env, argv[0], &zoom);
+    firefox_bridge_set_zoom((float)zoom);
+    napi_value undef = nullptr;
+    napi_get_undefined(env, &undef);
+    return undef;
+}
+
+napi_value RunChromeCommand(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    char cmd[256] = {0};
+    if (argc >= 1 && argv[0] != nullptr) {
+        napi_get_value_string_utf8(env, argv[0], cmd, sizeof(cmd) - 1, nullptr);
+    }
+    firefox_bridge_run_chrome_command(cmd);
     napi_value undef = nullptr;
     napi_get_undefined(env, &undef);
     return undef;
@@ -581,6 +687,7 @@ napi_value Export(napi_env env, napi_value exports) {
         OH_NativeXComponent_RegisterCallback(nativeXComponent, &g_xcomp_cb);
         OH_NativeXComponent_RegisterMouseEventCallback(nativeXComponent,
                                                        &g_mouse_cb);
+        // BUG-037 物理键: ArkTS onKeyEvent 不触发, 走原生键回调。
         int32_t krc = OH_NativeXComponent_RegisterKeyEventCallback(
             nativeXComponent, DispatchKeyEvent);
         OH_LOG_INFO(LOG_APP,
@@ -602,8 +709,10 @@ napi_value Export(napi_env env, napi_value exports) {
     reg_fn(env, exports, "injectSubKey", InjectSubKey);
     reg_fn(env, exports, "notifyLayoutSize", NotifyLayoutSize);
     reg_fn(env, exports, "setGrePath", SetGrePath);
+    reg_fn(env, exports, "setPhoneMode", SetPhoneMode);
     reg_fn(env, exports, "setStartupUrl", SetStartupUrl);
     reg_fn(env, exports, "loadUrl", LoadUrl);
+    reg_fn(env, exports, "openUrlNewTab", OpenUrlNewTab);
     reg_fn(env, exports, "goBack", GoBack);
     reg_fn(env, exports, "goForward", GoForward);
     reg_fn(env, exports, "reload", Reload);
@@ -613,6 +722,9 @@ napi_value Export(napi_env env, napi_value exports) {
     reg_fn(env, exports, "isLoading", IsLoading);
     reg_fn(env, exports, "getCurrentUrl", GetCurrentUrl);
     reg_fn(env, exports, "getTitle", GetTitle);
+    reg_fn(env, exports, "getPhoneUiState", GetPhoneUiState);
+    reg_fn(env, exports, "setZoom", SetZoom);
+    reg_fn(env, exports, "runChromeCommand", RunChromeCommand);
     reg_fn(env, exports, "sendKey", SendKey);
     reg_fn(env, exports, "sendScroll", SendScroll);
     reg_fn(env, exports, "setImeConfig", SetImeConfig);

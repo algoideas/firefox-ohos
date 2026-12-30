@@ -1,3 +1,11 @@
+/*
+ * 第二个浏览器窗口的宿主页面（多 Surface 阶段 2）。
+ * XComponent 不用 libraryname（native 模块每个 .so 只对一个 XComponent
+ * 生效）；改用 XComponentController.getXComponentSurfaceId() 把子 surface
+ * 的 id 交给 libffxbridge，由 native 侧
+ * OH_NativeWindow_CreateNativeWindowFromSurfaceId 建立 OHNativeWindow 并
+ * 绑定到对应的 Gecko toplevel（见 PORTING §12）。
+ */
 import * as ffxbridge from 'libffxbridge.so';
 import Logger from '../utils/Logger';
 import WindowUtil from '../utils/WindowUtil';
@@ -38,6 +46,7 @@ struct SubWindow {
   private dragStartX: number = -1;
   private dragStartY: number = -1;
   private lastTitleTap: number = 0;
+  /* 阶段 16: 贴边状态 0=无 1=左半屏 2=右半屏；preSnap 用于拖离还原。 */
   private snapState: number = 0;
   private preSnapX: number = 0;
   private preSnapY: number = 0;
@@ -415,6 +424,10 @@ struct SubWindow {
     }
     .width('100%')
     .height('100%')
+    /* 键盘焦点放在根容器，而不是 XComponent 表面：XComponent 有 surface
+     * 时会吞掉硬件键（主窗口必须用 native RegisterKeyEventCallback，
+     * BUG-037），ArkTS onKeyEvent 在它上面不触发。根容器聚焦后按键经
+     * onKeyEvent → injectSubKey 定向到本窗口。 */
     .focusable(true)
     .defaultFocus(true)
     .onKeyEvent((event: KeyEvent) => this.onSubKey(event))
@@ -541,6 +554,7 @@ struct SubWindow {
 
   /* 桌面式最大化/还原；GDK 侧 resize/bind 已 marshal 到 GTK 主循环，
    * 避免 surface 失效与 GTK draw frame 的跨线程竞态。 */
+  /* 阶段 16: 拖拽释放时贴边：顶部→最大化；左/右→半屏平铺。 */
   private applySnap(): void {
     if (this.surfaceId.length === 0 || this.maximized || this.windowFullscreen) {
       return;
@@ -559,12 +573,12 @@ struct SubWindow {
     if (r.x <= T) {
       x = 0;
       w = Math.floor(s.x / 2);
-      h = s.y;
+      h = s.y - 120;
       state = 1;
     } else if (r.x + r.w >= s.x - T) {
       x = Math.floor(s.x / 2);
       w = s.x - x;
-      h = s.y;
+      h = s.y - 120;
       state = 2;
     }
     if (state === 0) {

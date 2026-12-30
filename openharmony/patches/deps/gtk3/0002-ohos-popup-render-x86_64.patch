@@ -1,0 +1,700 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Firefox for OpenHarmony <dev@firefox-ohos.invalid>
+Date: Thu, 1 Jan 2026 00:00:00 +0000
+Subject: [PATCH] gtk3: fix popup surface painting and x86_64 sysroot lib path
+
+---
+ 2 file(s) changed
+
+diff --git a/gtk3/gdk/ohos/meson.build b/gtk3/gdk/ohos/meson.build
+--- a/gtk3/gdk/ohos/meson.build
++++ b/gtk3/gdk/ohos/meson.build
+@@ -34,7 +34,7 @@
+ 
+ # OpenHarmony native_window library (OH_NativeWindow_* functions)
+ ohos_native_window_lib = cc.find_library('native_window',
+-  dirs: [ohos_native_inc != '' ? join_paths(ohos_native_inc, '..', 'lib', 'aarch64-linux-ohos') : ''])
++  dirs: [ohos_native_inc != '' ? join_paths(ohos_native_inc, '..', 'lib', host_machine.cpu_family() + '-linux-ohos') : ''])
+ gdk_ohos_deps += [ohos_native_window_lib]
+ 
+ libgdk_ohos = static_library('gdk-ohos',
+diff --git a/gtk3/gdk/ohos/gdkwindow-ohos.c b/gtk3/gdk/ohos/gdkwindow-ohos.c
+--- a/gtk3/gdk/ohos/gdkwindow-ohos.c
++++ b/gtk3/gdk/ohos/gdkwindow-ohos.c
+@@ -89,7 +89,7 @@
+ #endif
+ }
+ 
+-/* Implemented in Gecko (RenderCompositorEGL.cpp, libxul) and
++/* BUG-158-44: implemented in Gecko (RenderCompositorEGL.cpp, libxul) and
+  * resolved lazily so libgdk-3 keeps no hard dependency on libxul. Called
+  * whenever the XComponent buffer geometry is re-synced: WebRender's EGL
+  * window surface is invalid from that moment on and its first frame would
+@@ -258,7 +258,7 @@
+ }
+ 
+ /* =====================================================================
+- * GPU present path.
++ * GPU present path (BUG-039).
+  *
+  * The legacy path paints every frame into a dma-buf with the CPU and pays
+  * for (a) a full-frame R/B byte swap (cairo ARGB32 is BGRA in memory while
+@@ -342,10 +342,10 @@
+   int tex_w, tex_h;
+   cairo_surface_t *stage;
+   int stage_w, stage_h;
+-  /* Buffer geometry currently in effect (set by the blit/geometry
++  /* BUG-158-44: buffer geometry currently in effect (set by the blit/geometry
+    * paths); the EGL window surface is rebuilt whenever it lags this. */
+   int cur_w, cur_h;
+-  /* Bumped whenever the presented snapshot changes size; a
++  /* BUG-158-44: bumped whenever the presented snapshot changes size; a
+    * change forces ohos_gpu_present() to upload the whole frame. */
+   guint64 frame_epoch;
+   gboolean initialized;
+@@ -356,7 +356,7 @@
+ static OhosGpuPresent g_gpu = {0,};
+ 
+ /* Frame dirty rect in staging coords, accumulated across all blits of the
+- * current tick; ohos_gpu_present uploads only these pixels. */
++ * current tick; ohos_gpu_present uploads only these pixels (BUG-040). */
+ static gboolean g_batch_dirty_full = FALSE;
+ static int g_batch_dirty_x = 0, g_batch_dirty_y = 0;
+ static int g_batch_dirty_w = 0, g_batch_dirty_h = 0;
+@@ -692,7 +692,7 @@
+                  g_gpu.gl_ver, renderer ? renderer : "?",
+                  glver ? glver : "?");
+ 
+-  /* One-shot dual-surface probe: hardware WR would
++  /* One-shot dual-surface probe (BUG-041 evaluation): hardware WR would
+    * give every Gecko toplevel/popup its own EGLSurface, but our OHOS
+    * backend shares ONE OHNativeWindow across all toplevels. Runs once on
+    * the first present, when a real window surface exists; a few ms of
+@@ -736,7 +736,7 @@
+   if (!g_gpu.active)
+     OHOS_GDK_WARN ("gpu-present: init FAILED, staying on CPU present path");
+   else
+-    /* 记录 GDK 后端 GLES 兜底呈现层已就绪。注意: Firefox 的 GPU
++    /* FIX-19: 记录 GDK 后端 GLES 兜底呈现层已就绪。注意: Firefox 的 GPU
+      * 加速主路径是 WebRender / RenderCompositorEGL, 本函数只在 GDK 需要
+      * 自己 present 时(CPU overlay / early frame)才走到, 不代表全局 GPU
+      * 加速由此提供; 权威可核查状态是 bridge 侧 FFX_GPU_PRESENT=1 环境行。
+@@ -750,13 +750,13 @@
+ /* Make sure the persistent staging image surface exists and EXACTLY matches
+  * the requested (current frame) size. Returns the surface or NULL.
+  *
+- * stage 必须恒等于当前逻辑帧尺寸，不能
++ * FIX-18 (语义对齐合入自 gtk3-ohos): stage 必须恒等于当前逻辑帧尺寸，不能
+  * 「只增不减」。GPU quad 以固定 texcoord 0..1 把整张 stage 铺进 EGL viewport，
+  * 旧策略在窗口缩小后仍保持历史最大尺寸（如 1920x952 压进 1286x678），界面
+  * 视觉压缩约 0.67 倍，而 GDK 布局/输入按新尺寸 → 点击错位。精确尺寸后
+  * stage == 逻辑帧 == 布局/输入空间；density!=1 仍由 quad 的 0..1 拉伸吸收。
+  *
+- * 与本树 主链的关系：ohos_gpu_present 已用 cur_w/cur_h +
++ * 与本树 BUG-158-44 主链的关系：ohos_gpu_present() 已用 cur_w/cur_h +
+  * frame_epoch + surface∩buffer 对「stage 偏大」做补偿。精确尺寸后 sw/sh 与
+  * cur_w/cur_h 一致，fin_w=MIN(sw,want_w) 退化为恒等、UV 裁剪分支不再触发，
+  * 属路径简化而非破坏。缩小时 tex_w/h 随 stage 重分配并置 g_batch_dirty_full
+@@ -779,7 +779,7 @@
+       g_gpu.stage_w = g_gpu.stage_h = 0;
+       return NULL;
+     }
+-  /* A freshly (re)allocated stage is zero-initialized (pure
++  /* BUG-146-18: a freshly (re)allocated stage is zero-initialized (pure
+    * black). Paint the chrome-background gray so a frame presented before
+    * the first clear (or a stage rebuilt on resize) shows light, not black. */
+   {
+@@ -815,7 +815,7 @@
+   int vw = g_gpu.surf_w, vh = g_gpu.surf_h;
+   int fin_w = sw, fin_h = sh;  /* presentable area = surface INTERSECT buffer */
+ 
+-  /* The surface is bound to a fixed buffer geometry. 
++  /* BUG-158-44: the surface is bound to a fixed buffer geometry. FIX-18
+    * now keeps the staging surface at the EXACT current frame size, so in
+    * steady state sw/sh == cur_w/cur_h == the EGL surface geometry and the
+    * overlap math below degenerates to identity. It is retained as a
+@@ -859,7 +859,7 @@
+       fin_h = MIN (sh, want_h);
+     }
+ 
+-  /* The context may have been released on another thread (the
++  /* BUG-044: the context may have been released on another thread (the
+    * early frame runs on the ArkTS thread and unbinds it). EGL contexts
+    * are thread-bound, so re-acquire on THIS thread every frame — the
+    * call is cheap when already current. */
+@@ -884,7 +884,7 @@
+       g_batch_dirty_full = TRUE;
+     }
+ 
+-  /* The main frame changed wholesale (snapshot re-pushed at a
++  /* BUG-158-44: the main frame changed wholesale (snapshot re-pushed at a
+    * new size) — nothing about the previous texture is reusable. Checked
+    * here, before the dirty rect is consulted, because the epoch is bumped
+    * from the compositor thread while this flag is reset on the GDK thread
+@@ -896,7 +896,7 @@
+       g_batch_dirty_full = TRUE;
+     }
+ 
+-  /* Dirty-rect upload: restrict the TexSubImage to the union of
++  /* Dirty-rect upload (BUG-040): restrict the TexSubImage to the union of
+    * this tick's blit footprints. Full frame on: fresh texture, size change,
+    * clear_first main-frame blit, or missing/invalid accumulated rect. */
+   int ux = 0, uy = 0, uw = sw, uh = sh;
+@@ -939,7 +939,7 @@
+                              data + (size_t) y * stride + (size_t) ux * 4);
+     }
+ 
+-  /* The stage now matches the buffer geometry exactly; the
++  /* FIX-18: the stage now matches the buffer geometry exactly; the
+    * surface-intersection / UV clamp is kept as a defensive guard (see the
+    * note at the top of this function). */
+   gpu_glViewport (0, 0, fin_w, fin_h);
+@@ -978,7 +978,7 @@
+  * popup in separate Request/Flush cycles — made the screen flicker between a
+  * main-frame-only image and the composed image whenever a menu was open. */
+ static gboolean g_batch_active = FALSE;
+-static gboolean g_batch_gpu = FALSE; /* present via GLES */
++static gboolean g_batch_gpu = FALSE; /* present via GLES (BUG-039) */
+ static OHNativeWindow *g_batch_nw = NULL;
+ static OHNativeWindowBuffer *g_batch_buffer = NULL;
+ static BufferHandle *g_batch_handle = NULL;
+@@ -990,8 +990,8 @@
+ static int g_batch_frame_x = 0;
+ static int g_batch_frame_y = 0;
+ 
+-/* Defined near gdk_ohos_snapshot_push (bottom of file).
+- * snapshots are keyed by toplevel GdkWindow so multiple
++/* BUG-146-24b: defined near gdk_ohos_snapshot_push (bottom of file).
++ * BUG-158-79: snapshots are keyed by toplevel GdkWindow so multiple
+  * windows (main + sub-windows) never overwrite each other's base frame. */
+ gboolean gdk_ohos_snapshot_copy (GdkWindow *window, unsigned char **out_data,
+                                  int *out_w, int *out_h);
+@@ -1020,7 +1020,7 @@
+   /* Fall back to the global native window if this display's binding is missing
+    * (e.g. Firefox opened a second GdkDisplay). Without this, blitting would
+    * silently no-op and the screen would stay black. */
+-  /* 次窗口有自己绑定的 OHNativeWindow，blit/overlay
++  /* 多 Surface 阶段 3: 次窗口有自己绑定的 OHNativeWindow，blit/overlay
+    * 必须落到它上面；popup (TEMP) 没有绑定，仍回退主 surface。 */
+   native_window = impl->native_window
+                       ? (OHNativeWindow *) impl->native_window
+@@ -1059,7 +1059,7 @@
+    * and must never re-geometry it: the display subsystem would stretch the
+    * popup-sized buffer across the whole screen ("UI suddenly enlarged").
+    *
+-   * at cold start the toplevel is 1x1 for the first ticks.
++   * BUG-146-18: at cold start the toplevel is 1x1 for the first ticks.
+    * Re-geometring the native buffer to 1x1 (a) reallocates it
+    * zero-initialized (pure black) and (b) invalidates the EGL window surface
+    * that gdk_ohos_early_frame created at the XComponent size — the present
+@@ -1098,7 +1098,7 @@
+ 
+   /* GPU present path: instead of RequestBuffer/mmap/CPU-blit into the
+    * dma-buf, paint into the persistent staging image surface and let
+-   * ohos_blit_batch_end upload it through GLES. */
++   * ohos_blit_batch_end() upload it through GLES (BUG-039). */
+   if (!g_batch_active && ohos_gpu_ensure_init ())
+     {
+       cairo_surface_t *stage = ohos_gpu_ensure_stage (w, h);
+@@ -1208,11 +1208,11 @@
+    * toplevel's own surface if it has one, and then (c) recursively composite
+    * every child window at its window-origin offset. The OpenHarmony backend
+    * has no window-system compositor, so this manual flattening is required.
+-   * GPU mode paints into the persistent staging surface instead. */
++   * GPU mode paints into the persistent staging surface instead (BUG-039). */
+   if (g_batch_gpu)
+     {
+       /* Accumulate this blit's footprint into the frame dirty rect
+-       *: a clear_first main-frame blit repaints everything,
++       * (BUG-040): a clear_first main-frame blit repaints everything,
+        * a popup blit touches its (x, y, w, h) area in staging coords. */
+       if (clear_first)
+         g_batch_dirty_full = TRUE;
+@@ -1271,20 +1271,20 @@
+       if (clear_first)
+         {
+           /* Full-frame blit: prefer the WebRender main-frame snapshot
+-           * pushed by the compositor. The toplevel's own
++           * pushed by the compositor (BUG-146-24b). The toplevel's own
+            * cairo backing store is EMPTY in GPU mode (Firefox composites
+            * via WebRender), so the old gray clear showed as a black
+            * background behind every popup. Fall back to the chrome-gray
+            * clear before the first snapshot arrives (cold start) or in
+            * pure CPU mode.
+-           * the fallback uses chrome-background gray, not
++           * BUG-043: the fallback uses chrome-background gray, not
+            * black — see the original rationale below. */
+           unsigned char *snap = NULL;
+           int snap_w = 0, snap_h = 0;
+           gboolean snap_painted = FALSE;
+           if (gdk_ohos_snapshot_copy (window, &snap, &snap_w, &snap_h))
+             {
+-          /* Paint the snapshot EDGE-EXTENDED to the whole
++          /* BUG-158-44: paint the snapshot EDGE-EXTENDED to the whole
+            * buffer instead of clearing to gray first. The snapshot is
+            * captured at the size the compositor had when it pushed it,
+            * which can be SMALLER than the buffer we are painting into — a
+@@ -1295,13 +1295,13 @@
+            * remaining band of the recycled dma-buf kept whatever it held
+            * (typically zeroed = pure black) — the reported black band on
+            * the right/bottom of the window.
+-           * cleared that band to chrome gray, which removed the
++           * BUG-158-40 cleared that band to chrome gray, which removed the
+            * black but still showed a gray block next to real content. The
+            * band sits OUTSIDE the page viewport (the window grew into space
+            * that previously showed the browser background), so extending
+            * the snapshot's edge row/column is the closest correct content:
+            * no black, no gray block, and it self-corrects on the next
+-           * snapshot push (also makes the compositor push one
++           * snapshot push (BUG-158-44 also makes the compositor push one
+            * immediately on a size change). */
+           cairo_surface_t *snap_surf =
+               cairo_image_surface_create_for_data (
+@@ -1375,7 +1375,7 @@
+                     if (!snap_painted)
+             {
+               /* Whole-buffer clear so stale frames never bleed through.
+-               * use the chrome-background gray, not black — at
++               * BUG-043: use the chrome-background gray, not black — at
+                * cold start the first blits run before Gecko's chrome has
+                * rendered, and a black clear presented a black frame that
+                * overwrote the early-frame placeholder. */
+@@ -1389,7 +1389,7 @@
+ 
+       /* The main toplevel sits at (0,0) within the native buffer; a popup
+        * is a separate root-child TEMP window whose x/y are ROOT-relative.
+-       * using them directly offset the popup by the
++       * BUG-146-24b: using them directly offset the popup by the
+        * toplevel's own position ("popup at the wrong position"). Overlay
+        * at the popup's offset from the toplevel origin instead. */
+       if (clear_first)
+@@ -1403,7 +1403,7 @@
+           oy = window->y - g_batch_frame_y;
+         }
+ 
+-      /* In GL-active (WebRender) mode the toplevel and its
++      /* BUG-146-24b: in GL-active (WebRender) mode the toplevel and its
+        * children (MozContainer) keep EMPTY cairo backing stores — Firefox
+        * composites via EGL — and painting the child's zero-initialised
+        * opaque buffer covers the snapshot/gray base with BLACK (the black
+@@ -1441,7 +1441,7 @@
+ 
+ /* cairo's ARGB32 surface stores pixels in memory as B,G,R,A on little-
+  * endian machines, but the native buffer is declared RGBA_8888 because
+- * mali cannot import BGRA dma-bufs. Swap the R and B bytes
++ * mali cannot import BGRA dma-bufs (see BUG-032). Swap the R and B bytes
+  * of every pixel so the compositor samples the intended colors. Runs
+  * once per frame in batch_end, over the whole buffer. */
+ static void
+@@ -1468,7 +1468,7 @@
+  * with exactly ONE FlushBuffer so the compositor only ever sees complete
+  * frames (main window + all popups already composited).
+  * GPU mode instead uploads the staging frame through GLES and calls
+- * eglSwapBuffers: no R/B swap, no dma-buf sync, no FlushBuffer. */
++ * eglSwapBuffers (BUG-039): no R/B swap, no dma-buf sync, no FlushBuffer. */
+ static void
+ ohos_blit_batch_end (void)
+ {
+@@ -1478,7 +1478,7 @@
+   if (g_batch_gpu)
+     {
+       ohos_gpu_present ();
+-      /* Frame done: reset the per-frame dirty accumulation. */
++      /* Frame done: reset the per-frame dirty accumulation (BUG-040). */
+       g_batch_dirty_full = FALSE;
+       g_batch_dirty_x = g_batch_dirty_y = 0;
+       g_batch_dirty_w = g_batch_dirty_h = 0;
+@@ -1573,6 +1573,29 @@
+         main_toplevel = window;
+     }
+ 
++  /* BUG-158-105: 只要仍有已映射的 TEMP popup (菜单/下拉/通知门铃如扩展安装确认
++   * 面板), 就不能走 GPU 稳态早退 —— 共享 buffer 是多缓冲, 且 WebRender 随时
++   * 可能呈现新帧覆盖 overlay, 必须每个 tick 在下方 popup overlay 循环里重新
++   * 合成 (frame + popup)。此前仅看 dirty: 静态面板 (无 hover/无重绘) 首帧合成
++   * 后 dirty 清零即早退, 下一帧被覆盖 → 面板"闪现即消失"。 */
++  if (main_toplevel == NULL && !have_popup)
++    {
++      for (l = ohos_display->toplevels; l != NULL; l = l->next)
++        {
++          GdkWindowImplOHOS *impl = l->data;
++          GdkWindow *window = impl ? impl->wrapper : NULL;
++          if (window == NULL || GDK_WINDOW_DESTROYED (window))
++            continue;
++          if (!GDK_WINDOW_IS_MAPPED (window))
++            continue;
++          if (GDK_WINDOW_TYPE (window) == GDK_WINDOW_TEMP)
++            {
++              have_popup = TRUE;
++              break;
++            }
++        }
++    }
++
+   if (main_toplevel == NULL && !have_popup)
+     {
+       /* Throttle this diagnostic to ~1 line / 2s so the log stays readable.
+@@ -1582,7 +1605,7 @@
+        *       Firefox simply hasn't painted (compositor not producing frames). */
+       void *eff_nw = ohos_display->native_window ? (void *) ohos_display->native_window
+                                                  : g_ohos_native_window_global;
+-      /* In GPU mode (FFX_OHOS_GL_ACTIVE, set by Gecko's
++      /* BUG-158-32: in GPU mode (FFX_OHOS_GL_ACTIVE, set by Gecko's
+        * GLContextProviderEGL on compositor context creation) WebRender
+        * presents every frame itself via eglSwapBuffers and never walks the
+        * GDK paint path, so impl->dirty stays unset in steady state — case
+@@ -1620,7 +1643,7 @@
+       return;
+     }
+ 
+-  /* When Gecko's WebRender owns the XComponent
++  /* Pure-GPU phase 1 (BUG-146-19): when Gecko's WebRender owns the XComponent
+    * EGL surface (FFX_OHOS_GL_ACTIVE, set by GLContextProviderEGL on successful
+    * compositor context creation), it presents every frame via
+    * eglSwapBuffers (RenderCompositorEGL). We must not RequestBuffer/
+@@ -1629,12 +1652,12 @@
+    * in sync on resize: a geometry change invalidates the EGL surface and
+    * RenderCompositorEGL recovers via GLContextEGL::RenewSurface, which needs
+    * the new geometry in effect first (same w>1&&h>1 guard as the blit path,
+-   * ). If the handshake was never set (GL init failed), this branch
++   * BUG-146-18). If the handshake was never set (GL init failed), this branch
+    * is dead and the CPU blit path below runs unchanged. */
+   if (g_getenv ("FFX_OHOS_GL_ACTIVE") != NULL)
+     {
+       GList *pl;
+-      /* XUL popups (menus, dropdown panels) are
++      /* BUG-146-24: XUL popups (menus, dropdown panels) are
+        * GDK_WINDOW_TEMP windows. In GPU mode Gecko presents the main
+        * frame via its own EGL surface; a popup has no native window of
+        * its own (single XComponent) and reaches the screen only through
+@@ -1662,7 +1685,7 @@
+               break;
+             }
+         }
+-      /* The buffer-geometry sync must run whether or not a popup
++      /* BUG-158-38: the buffer-geometry sync must run whether or not a popup
+        * is alive. It used to sit inside the !popup_alive branch, so while a
+        * menu/dropdown was open the XComponent native window kept the OLD
+        * geometry: WebRender's RenderCompositorEGL::BeginFrame saw
+@@ -1687,13 +1710,13 @@
+               continue;
+             if (impl->configured)
+               continue;
+-            /* Geometry must be pushed to each toplevel's own surface.
+-             * Using the main window's native window for every toplevel
+-             * resizes the main XComponent buffer to the child size on the
+-             * child's first tick, leaving black bands at the main window
+-             * edges until the next resize. The main toplevel uses the
+-             * display/global surface; a secondary toplevel only has its
+-             * own native window after bind, so skip it until then. */
++            /* 多 Surface 修复: 几何必须同步到该 toplevel 自己的 surface。
++             * 旧代码对所有 toplevel 都用主窗口的 eff_nw，新建子窗口
++             * (1280x750) 的第一个 tick 会把主窗口 XComponent buffer 改成
++             * 子窗口尺寸 (主窗口本体 1286x678) -> 主窗口顶部/边缘黑带，
++             * 直到下次 resize 才恢复。主 toplevel 用 display/global
++             * surface；次 toplevel 只有 bind 之后才有自己的 native
++             * window，未 bind 时跳过（bind 时会设置 geometry）。 */
+             const gboolean is_main =
+               (window == ohos_display->main_toplevel);
+             OHNativeWindow *nw = (OHNativeWindow *) impl->native_window;
+@@ -1712,7 +1735,7 @@
+             impl->configured = TRUE;
+             if (is_main)
+               {
+-                /* The geometry change invalidates the EGL window
++                /* BUG-158-44: the geometry change invalidates the EGL window
+                  * surface that WebRender's RenderCompositorEGL renders into.
+                  * Its per-frame mismatch check rebuilds it and, until the
+                  * rebuild lands, the first frame after the rebuild samples an
+@@ -1723,7 +1746,7 @@
+                  * force the next presented frame to carry the whole buffer. */
+                 gdk_ohos_notify_buffer_resized (w, h);
+                 /* Part of the same XComponent buffer the CPU overlay pass
+-                 * draws into: keep the staging EGL surface bound
++                 * draws into (BUG-158-44): keep the staging EGL surface bound
+                  * to the geometry actually in effect, whichever side
+                  * presents. The staging surface belongs to the main XComponent
+                  * only — a secondary window has its own buffer and must not
+@@ -1769,7 +1792,7 @@
+             }
+         }
+ 
+-      /* A popup belongs to the window it is transient
++      /* 多 Surface 阶段 3: a popup belongs to the window it is transient
+        * for. Blit that owner (not the newest non-TEMP window) so a menu
+        * opened in a sub-window is composited into the sub-window's own
+        * surface; with two windows the old "newest mapped" pick wrote the
+@@ -1840,7 +1863,7 @@
+                   if (owner != frame_win)
+                     continue;
+ 
+-                  /* Probe: where the popup shell and its content
++                  /* BUG-158-42 probe: where the popup shell and its content
+                    * child actually sit. The overlay paints at
+                    * (shell.x - frame.x) + child.x, so a mis-anchored menu is
+                    * fully explained by these four numbers. */
+@@ -1922,9 +1945,9 @@
+   return G_SOURCE_CONTINUE;
+ }
+ 
+-/* 33ms blit timer 是重复型 GSource。此前不保存 source id、
++/* BUG-158-50: 33ms blit timer 是重复型 GSource。此前不保存 source id、
+  * 不持有 display 强引用、dispose 时也不取消 —— 窗口会话重建
+- * 后定时器仍以悬垂 display 指针调用
++ * (BUG-158-34 场景) 后定时器仍以悬垂 display 指针调用
+  * update_dirty_windows(); display 重建时还会叠加第二个 33ms 定时器。
+  * 与 nsITimer 纪律一致: 显式保存 id、dispose 显式取消、source 持强引用。 */
+ static guint ohos_blit_timer_id = 0;
+@@ -1985,7 +2008,7 @@
+ 
+   ohos_display->toplevels = g_list_prepend (ohos_display->toplevels, impl);
+ 
+-  /* The first TOPLEVEL owns the display's native
++  /* Multi-window stage 1: the first TOPLEVEL owns the display's native
+    * window (the app XComponent); later TOPLEVELs stay unbound (NULL) until
+    * ArkTS provides their own surface. Never let a secondary window use the
+    * main surface. */
+@@ -2049,7 +2072,7 @@
+   h = gdk_window_get_height (impl->wrapper);
+ 
+   /* Create the backing store if missing.
+-   * cairo zero-initializes the surface (ARGB32 0x00000000 =
++   * BUG-146-18: cairo zero-initializes the surface (ARGB32 0x00000000 =
+    * black). At cold start the toplevel is 1x1 for the first ticks, so paint
+    * the backing store with the chrome-background gray instead of leaving
+    * that 1x1 pixel black. */
+@@ -2083,7 +2106,7 @@
+ 
+ /* ---- show / hide / withdraw ---- */
+ 
+-/* When a XUL popup (GDK_WINDOW_TEMP) closes, the last frame on
++/* BUG-158-91: when a XUL popup (GDK_WINDOW_TEMP) closes, the last frame on
+  * screen is the CPU overlay composite (WebRender snapshot + popup) that GDK
+  * wrote into the XComponent buffer while the popup was alive. In GPU mode
+  * WebRender is damage-driven and presents nothing when the page itself did
+@@ -2157,7 +2180,7 @@
+   _gdk_ohos_window_grab_check_unmap (window, 0);
+   _gdk_window_clear_update_area (window);
+ 
+-  /* A hidden/unmapped sub-window must not stay referenced by
++  /* BUG-158-93: a hidden/unmapped sub-window must not stay referenced by
+    * the synthesized-focus bookkeeping (it may be destroyed next). */
+   {
+     GdkDisplay *d = gdk_window_get_display (window);
+@@ -2178,7 +2201,7 @@
+ static void
+ gdk_window_ohos_withdraw (GdkWindow *window)
+ {
+-  /* GTK's gtk_window_unmap withdraws the toplevel via
++  /* BUG-158-79: GTK's gtk_window_unmap() withdraws the toplevel via
+    * gdk_window_withdraw(), which (unlike gdk_window_hide()) does NOT set
+    * GDK_WINDOW_STATE_WITHDRAWN itself — each backend's withdraw must do it
+    * (see gdk_window_wayland_withdraw). Without this the hidden popup stayed
+@@ -2232,7 +2255,7 @@
+     }
+ 
+   ohos_display = GDK_OHOS_DISPLAY (gdk_window_get_display (window));
+-  /* Drop synthesized-focus references before the window is
++  /* BUG-158-93: drop synthesized-focus references before the window is
+    * finalized, otherwise the next touch on a rebuilt sub-window dispatches
+    * a FOCUS_CHANGE(out) to this freed GdkWindow (SIGSEGV). */
+   if (ohos_display->last_sub_focus == window)
+@@ -2244,13 +2267,13 @@
+    * screen constraint rect back to the remaining windows so popups on the
+    * main window are not laid out taller than its surface. */
+   gdk_ohos_display_sync_screen_geometry (ohos_display);
+-  /* 绑定了独立 surface 的次窗口被 Gecko 销毁（关闭
++  /* 多 Surface 阶段 4d: 绑定了独立 surface 的次窗口被 Gecko 销毁（关闭
+    * 最后一个标签页 / window.close）时通知 bridge，由 ArkTS 销毁子窗口，
+    * 避免留下冻结的僵尸窗口。主窗口 native_window 与 display 相同，跳过。 */
+   if (impl->native_window != NULL &&
+       impl->native_window != ohos_display->native_window)
+     _gdk_ohos_notify_subwindow_closed (impl->native_window);
+-  /* A rebuilt main window (session
++  /* Multi-window stage 1: a rebuilt main window (BUG-158-34 session
+    * rebuild) must be able to claim the display surface again. */
+   if (ohos_display->main_toplevel == window)
+     ohos_display->main_toplevel = NULL;
+@@ -2296,11 +2319,11 @@
+   if (gdk_window_get_window_type (window) == GDK_WINDOW_TOPLEVEL)
+     {
+       GdkOHOSDisplay *od = (GdkOHOSDisplay *) gdk_display_get_default ();
+-      /* Only the main toplevel shares the app surface;
++      /* Multi-window stage 1: only the main toplevel shares the app surface;
+        * secondary windows keep their own (XComponent-derived) geometry. */
+       gboolean is_secondary =
+           od != NULL && od->main_toplevel != NULL && window != od->main_toplevel;
+-      /* 次窗口以自己绑定的 XComponent surface 尺寸为准。
++      /* 多 Surface 阶段 3: 次窗口以自己绑定的 XComponent surface 尺寸为准。
+        * Gecko 新窗口会继承 opener 的内容尺寸 (1286x678)，与子 surface
+        * 1280x800 不符；不钳制时 buffer 被系统按底部对齐裁切，顶部黑边
+        * (800-678=122px) 且触摸坐标整体偏移。钳制后 CONFIGURE 让 GTK
+@@ -2355,7 +2378,7 @@
+ 
+   if (gdk_window_get_window_type (window) == GDK_WINDOW_TEMP)
+     {
+-      /* Right-aligned menus (AppMenu) are first positioned at
++      /* BUG-146-24c: right-aligned menus (AppMenu) are first positioned at
+        * the anchor x with the panel width still unknown; when the real
+        * width arrives the panel extends past the right edge of the single
+        * XComponent surface and is clipped ("menu shows only a left
+@@ -2736,7 +2759,7 @@
+   impl->maximized = FALSE;
+ }
+ 
+-/* OHOS 没有窗口管理器，GTK 的 gtk_window_fullscreen
++/* 多 Surface 阶段 11: OHOS 没有窗口管理器，GTK 的 gtk_window_fullscreen
+  * 最终落到这两个 vfunc。之前是空实现：Gecko 的 F11 命令执行了
+  * MakeFullScreen，但 (a) WM 不会改 OHOS 窗口尺寸，(b) 不给 Gecko 发
+  * window-state 事件，chrome 不隐藏。这里发出 GDK_WINDOW_STATE 事件，
+@@ -2937,7 +2960,7 @@
+ }
+ 
+ /* =====================================================================
+- * Early first frame: cold start shows the system splash logo
++ * Early first frame (BUG-042): cold start shows the system splash logo
+  * until the ability window is ready, then a black XComponent for the
+  * remaining ~3s of XRE_main initialization before Gecko's first frame.
+  * This API paints a light placeholder frame through the GPU present
+@@ -2990,7 +3013,7 @@
+   g_gpu.cur_w = w;
+   g_gpu.cur_h = h;
+   ohos_gpu_present ();
+-  /* KEEP the EGL surface alive — destroying it makes the
++  /* BUG-044: KEEP the EGL surface alive — destroying it makes the
+    * compositor drop the window's buffer for a few frames (black flash)
+    * until the first blit's eglCreateWindowSurface swaps again. Only
+    * release the context from this (ArkTS) thread: an EGL context is
+@@ -3003,7 +3026,7 @@
+ }
+ 
+ /* =====================================================================
+- * expose the bound OHNativeWindow to
++ * Pure-GPU phase 1 (BUG-146-19): expose the bound OHNativeWindow to
+  * Gecko's gfx layer. GLContextProviderEGL (via
+  * GtkCompositorWidget::GetEGLNativeWindow) uses it to create WebRender's
+  * EGL window surface directly on the XComponent — the same call the
+@@ -3016,11 +3039,12 @@
+   return g_ohos_native_window_global;
+ }
+ 
+-/* Per-toplevel native window lookup. The main
++/* Multi-window stage 1: per-toplevel native window lookup. The main
+  * toplevel resolves to display->native_window (bound at startup); a
+  * secondary toplevel resolves only after bind_toplevel_surface() assigned
+  * its ArkTS surface. Returns NULL for an unbound window on purpose: the
+- * compositor must not present a secondary window into the main surface */
++ * compositor must not present a secondary window into the main surface
++ * (BUG-158-66 hijack). */
+ __attribute__ ((visibility ("default")))
+ void *
+ gdk_ohos_get_native_window_for (gpointer window_ptr)
+@@ -3049,7 +3073,54 @@
+   return NULL;
+ }
+ 
+-/* Release the early-frame's EGL window surface so Gecko can
++/* 将 cairo 源表面直接绘制到窗口的 backing surface (impl->surface)。
++ * 供 WindowSurfaceOHOS (SWGL popup 合成) 使用: 走 gdk_window_begin_paint_rect +
++ * gdk_cairo_create 时, GDK 会把 paint region 与 window->clip_region 求交; popup
++ * (GDK_WINDOW_TEMP) 窗口的 clip_region 未经过 recompute_visible_regions 初始化
++ * 为空 → 绘制被完全裁剪 → 弹层表面永远空白 (ink=0, 菜单/扩展安装确认面板不可见)。
++ * 直接写 impl->surface 并标脏, 由 overlay 循环合成到主 buffer。 */
++__attribute__ ((visibility ("default")))
++void
++gdk_ohos_paint_window_surface (gpointer window_ptr, gpointer src_surface_ptr,
++                               int dst_w, int dst_h)
++{
++  GdkWindow *window = (GdkWindow *) window_ptr;
++  cairo_surface_t *src = (cairo_surface_t *) src_surface_ptr;
++  GdkWindowImplOHOS *impl;
++
++  if (window == NULL || GDK_WINDOW_DESTROYED (window) || src == NULL)
++    return;
++  if (!GDK_WINDOW_IS_OHOS (window))
++    return;
++
++  impl = GDK_WINDOW_IMPL_OHOS (window->impl);
++  if (impl->surface == NULL)
++    {
++      gdk_window_ohos_ref_cairo_surface (window);
++      if (impl->surface == NULL)
++        return;
++    }
++
++  int sw = cairo_image_surface_get_width (src);
++  int sh = cairo_image_surface_get_height (src);
++  if (sw <= 0 || sh <= 0 || dst_w <= 0 || dst_h <= 0)
++    return;
++
++  cairo_t *cr = cairo_create (impl->surface);
++  if (cairo_status (cr) == CAIRO_STATUS_SUCCESS)
++    {
++      cairo_set_operator (cr, CAIRO_OPERATOR_SOURCE);
++      cairo_scale (cr, (double) dst_w / (double) sw,
++                   (double) dst_h / (double) sh);
++      cairo_set_source_surface (cr, src, 0, 0);
++      cairo_paint (cr);
++    }
++  cairo_destroy (cr);
++  cairo_surface_flush (impl->surface);
++  impl->dirty = TRUE;
++}
++
++/* BUG-146-19: release the early-frame's EGL window surface so Gecko can
+  * create its own surface on the same native window. The window's buffer
+  * stream holds only one EGL surface — a second eglCreateWindowSurface
+  * fails with EGL_BAD_DISPLAY (0x3000). Safe to call from any thread:
+@@ -3074,7 +3145,7 @@
+   g_gpu.active = FALSE;
+ }
+ 
+-/* Report whether a popup (GDK_WINDOW_TEMP toplevel) is
++/* BUG-146-24: report whether a popup (GDK_WINDOW_TEMP toplevel) is
+  * currently alive. Gecko's RenderCompositorEGL polls this before
+  * eglSwapBuffers — while a popup is up, the CPU overlay pass in
+  * update_dirty_windows owns presentation (the single XComponent buffer
+@@ -3107,11 +3178,11 @@
+   return alive;
+ }
+ 
+-/* Popup ownership. Each toplevel has its own renderer and buffer stream,
+- * so a popup open on one window must not pause eglSwapBuffers on the
+- * others: a child window created from that menu would otherwise stay on
+- * a black frame until the next user-driven present. Only the toplevel
+- * that owns the popup yields its buffer to the GDK CPU overlay pass. */
++/* 多 Surface: popup 归属判定。主窗口的菜单打开时，其它（子）窗口的
++ * renderer 各有独立的 buffer stream，不能因为"全局有 popup"就暂停
++ * eglSwapBuffers —— 菜单里点"新建窗口"创建的子窗口会一直停在黑帧，
++ * 直到用户点击触发下一次呈现（§12.13 现象）。只有 popup 所属的
++ * toplevel 才需要让出 buffer 给 GDK 的 CPU overlay pass。 */
+ __attribute__ ((visibility ("default")))
+ int
+ gdk_ohos_popup_alive_for (void *aGdkWindow)
+@@ -3164,7 +3235,7 @@
+   return 0;
+ }
+ 
+-/* WebRender frame snapshot slots. While a popup is alive,
++/* BUG-146-24b: WebRender frame snapshot slots. While a popup is alive,
+  * WebRender suspends eglSwapBuffers (the XComponent buffer stream belongs
+  * to the CPU overlay pass) and instead glReadPixels the last composited
+  * frame into the slot of ITS toplevel. The overlay pass then uses that
+@@ -3173,7 +3244,7 @@
+  * blitting it cleared the buffer to gray = the reported black/blank
+  * background.
+  *
+- * the slot used to be global (one per process). With multiple
++ * BUG-158-79: the slot used to be global (one per process). With multiple
+  * windows (main + sub-windows) each renderer pushed its own frame into the
+  * same buffer, so the overlay for one window could paint another window's
+  * frame (or a wrong-size snapshot) and the size-change bookkeeping fought
+@@ -3269,7 +3340,7 @@
+       slot->data = g_malloc (need);
+       slot->w = w;
+       slot->h = h;
+-      /* A resize while a popup is alive swaps the snapshot for
++      /* BUG-158-44: a resize while a popup is alive swaps the snapshot for
+        * one of a different size. Everything cached for the OLD snapshot is
+        * invalid — notably the last-frame texture-dirty bookkeeping below,
+        * which otherwise makes the next present upload only what changed

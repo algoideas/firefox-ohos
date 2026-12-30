@@ -1,0 +1,1026 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Firefox for OpenHarmony <dev@firefox-ohos.invalid>
+Date: Thu, 1 Jan 2026 00:00:00 +0000
+Subject: [PATCH] ohos: phone UI bridge, first-paint fix and extension popup fixes
+
+---
+ 7 file(s) changed
+
+diff --git a/js/xpconnect/src/XPCJSContext.cpp b/js/xpconnect/src/XPCJSContext.cpp
+--- a/js/xpconnect/src/XPCJSContext.cpp
++++ b/js/xpconnect/src/XPCJSContext.cpp
+@@ -988,10 +988,17 @@
+ #endif
+ 
+   bool writeProtectCode = true;
++#ifdef __OHOS__
++  // OpenHarmony: 内核 XPM 在 mprotect(PROT_EXEC) 时 printk 刷串口 console,
++  // 每次 JIT 代码页 W^X 切换耗时极高 (about:preferences 首帧 40s+, 占 93% CPU)。
++  // 单进程模式下父进程原本强制 W^X; 改为 RWX 映射 (一次 mmap, 不再反复 mprotect)。
++  writeProtectCode = false;
++#else
+   if (XRE_IsContentProcess()) {
+     writeProtectCode =
+         StaticPrefs::javascript_options_content_process_write_protect_code();
+   }
++#endif
+   JS_SetGlobalJitCompilerOption(cx, JSJITCOMPILER_WRITE_PROTECT_CODE,
+                                 writeProtectCode);
+ }
+diff --git a/browser/base/content/popup-notifications.inc.xhtml b/browser/base/content/popup-notifications.inc.xhtml
+--- a/browser/base/content/popup-notifications.inc.xhtml
++++ b/browser/base/content/popup-notifications.inc.xhtml
+@@ -10,8 +10,7 @@
+            hidden="true"
+            orient="vertical"
+            noautofocus="true"
+-           role="alert"
+-           remote="true"/>
++           role="alert"/>
+ 
+     <popupnotification id="speech-recognition-model-download-notification" hidden="true">
+       <popupnotificationheader id="speech-recognition-model-download-header">
+diff --git a/toolkit/library/libxul.symbols b/toolkit/library/libxul.symbols
+--- a/toolkit/library/libxul.symbols
++++ b/toolkit/library/libxul.symbols
+@@ -2,6 +2,7 @@
+ uprofiler_get
+ # OpenHarmony runtime-navigation glue (FFXBridgeGlue.cpp) — dlsym'd by libffxbridge.so
+ FirefoxOHOSLoadURI
++FirefoxOHOSOpenURIInNewTab
+ FirefoxOHOSGetNavState
+ FirefoxOHOSInitNav
+ FirefoxOHOSGoBack
+@@ -9,20 +10,27 @@
+ FirefoxOHOSReload
+ FirefoxOHOSStop
+ FirefoxOHOSGetTitle
++FirefoxOHOSGetPhoneUiState
++FirefoxOHOSSetZoom
++FirefoxOHOSRunChromeCommand
++# Multi-surface stage 9: per-window title emitter registration
+ FirefoxOHOSSetTitleCallback
+ FirefoxOHOSSetFullscreenCallback
+ FirefoxOHOSToggleFullscreenForWidget
+ FirefoxOHOSReloadWidget
+ FirefoxOHOSZoomWidget
+ FirefoxOHOSDoCommandWidget
++# Multi-surface stage 6: close a sub-window from its ArkTS title bar
+ FirefoxOHOSCloseWidget
+ # OpenHarmony soft-keyboard hook (nsWindow.cpp) — dlsym'd by libffxbridge.so,
+ # written by firefox_bridge on startup, invoked from nsWindow::SetInputContext
+ gdk_ohos_notify_ime_focus
++# OpenHarmony resize hook (RenderCompositorEGL.cpp, BUG-158-44) — dlsym'd by
+ # libgdk-3.so right after SET_BUFFER_GEOMETRY on resize; forces the next
+ # presented frame to be full-damage so the rebuilt EGL surface never shows
+ # an uninitialised (black) buffer.
+ gdk_ohos_notify_buffer_resized
++# OpenHarmony file-picker bridge (BUG-158-28) — dlsym'd by libffxbridge.so,
+ # feeds nsFilePicker(__OHOS__) ⇄ ArkTS DocumentViewPicker
+ FirefoxOHOSFilePickerSetEmitter
+ FirefoxOHOSFilePickerEmit
+diff --git a/widget/gtk/FFXBridgeGlue.cpp b/widget/gtk/FFXBridgeGlue.cpp
+--- a/widget/gtk/FFXBridgeGlue.cpp
++++ b/widget/gtk/FFXBridgeGlue.cpp
+@@ -11,8 +11,10 @@
+  */
+ 
+ #include "nsIWindowMediator.h"
++#include "nsIBrowserDOMWindow.h"
+ #include "nsWindow.h"
+ #include "nsPIDOMWindow.h"
++// OpenHarmony port (BUG-158-17): GetDocShell()'s inline definition lives in
+ // the Inlines header; without it no TU emits the definition and the libxul
+ // link fails with "undefined hidden symbol".
+ #include "nsPIDOMWindowInlines.h"
+@@ -40,9 +42,15 @@
+ #include "mozilla/Attributes.h"
+ #include "mozilla/dom/BrowsingContext.h"
+ #include "mozilla/dom/Document.h"
++#include "mozilla/dom/CanonicalBrowsingContext.h"
++#include "nsWeakReference.h"
++#include <glib.h>
++#include <prtime.h>
+ 
+ #define FFX_GLUE_API __attribute__((visibility("default")))
+ 
++extern "C" void UpdatePhoneUiState();
++
+ namespace {
+ 
+ // Live navigation state, written on the main thread, read from any thread via
+@@ -53,9 +61,34 @@
+ static char g_url[2048] = {0};
+ static char g_title[1024] = {0};
+ 
++// 首帧耗时诊断 (BUG-158-104): 记录一次导航的起始时间与关键节点。
++// 日志前缀 [FFX-EVT] 复用 ffxlog 转发通道输出到 hilog, 便于与截图时间对齐。
++static mozilla::Atomic<double> g_nav_t0(0.0);
++// 子资源请求计数 (STATE_IS_REQUEST 且非 NETWORK/DOCUMENT): 用于区分
++// 首帧慢是 I/O (大量 omni.ja 小文件) 还是 CPU (JS 解析/执行)。
++static mozilla::Atomic<int> g_req_starts(0);
++static mozilla::Atomic<int> g_req_stops(0);
++static mozilla::Atomic<int> g_req_slow(0);
++static double g_req_t0 = 0.0;
++static double FfxNowMs() { return (double)PR_Now() / 1000.0; }
++static const char* FfxReadyName(int r) {
++  switch (r) {
++    case 0:
++      return "uninit";
++    case 1:
++      return "loading";
++    case 3:
++      return "interactive";
++    case 4:
++      return "complete";
++    default:
++      return "?";
++  }
++}
++
+ // 从 content docshell 读取页面标题, 写入 g_title (main-thread only)。
+ // 状态栏 getTitle 依赖此状态; 缺失时 App 状态栏永远显示 "Firefox"。
+-// nsIDocShell 无 GetTitle —— 经 content Document 取。
++// Firefox 140 的 nsIDocShell 已无 GetTitle —— 经 content Document 取。
+ void UpdateTitle(nsIDocShell* aContent) {
+   if (!aContent) return;
+   nsCOMPtr<nsPIDOMWindowOuter> win = aContent->GetWindow();
+@@ -74,8 +107,8 @@
+ nsresult GetActiveContentDocShell(nsIDocShell** aOut);
+ void UpdateNavState();
+ void EnsureListenerAttached();
+-
+-class FFXWebProgressListener final : public nsIWebProgressListener {
++class FFXWebProgressListener final : public nsIWebProgressListener,
++                                     public nsSupportsWeakReference {
+  public:
+   FFXWebProgressListener() = default;
+   NS_DECL_ISUPPORTS
+@@ -84,18 +117,63 @@
+   ~FFXWebProgressListener() = default;
+ };
+ 
+-NS_IMPL_ISUPPORTS(FFXWebProgressListener, nsIWebProgressListener)
++// 必须实现 nsISupportsWeakReference: BrowsingContextWebProgress::
++// AddProgressListener 内部 do_GetWeakReference, 不支持弱引用会返回
++// NS_ERROR_INVALID_ARG 且监听器静默不生效 (BUG-158-104)。
++NS_IMPL_ISUPPORTS(FFXWebProgressListener, nsIWebProgressListener,
++                  nsISupportsWeakReference)
+ 
+ NS_IMETHODIMP FFXWebProgressListener::OnStateChange(nsIWebProgress* aWebProgress,
+                                                     nsIRequest* aRequest,
+                                                     uint32_t aStateFlags,
+                                                     nsresult aStatus) {
+-  if (aStateFlags & nsIWebProgressListener::STATE_IS_NETWORK) {
+-    if (aStateFlags & nsIWebProgressListener::STATE_START) {
++  const bool isNet =
++      (aStateFlags & nsIWebProgressListener::STATE_IS_NETWORK) != 0;
++  const bool isDoc =
++      (aStateFlags & nsIWebProgressListener::STATE_IS_DOCUMENT) != 0;
++  const bool isStart =
++      (aStateFlags & nsIWebProgressListener::STATE_START) != 0;
++  const bool isStop = (aStateFlags & nsIWebProgressListener::STATE_STOP) != 0;
++  const bool isReq =
++      (aStateFlags & nsIWebProgressListener::STATE_IS_REQUEST) != 0;
++  if (isReq && !isNet && !isDoc) {
++    if (isStart) {
++      g_req_starts++;
++      g_req_t0 = FfxNowMs();
++    } else if (isStop) {
++      g_req_stops++;
++      double d = g_req_t0 > 0.0 ? FfxNowMs() - g_req_t0 : 0.0;
++      if (d > 1000.0) {
++        g_req_slow++;
++        nsCString rname;
++        if (aRequest) aRequest->GetName(rname);
++        fprintf(stderr, "[FFX-EVT] slow_req %s took=%.0fms\n", rname.get(),
++                d);
++      }
++    }
++  }
++  if (isNet || isDoc) {
++    const double now = FfxNowMs();
++    if (isStart && g_nav_t0 == 0.0) g_nav_t0 = now;
++    nsCString name;
++    if (aRequest) aRequest->GetName(name);
++    fprintf(stderr,
++            "[FFX-EVT] state net=%d doc=%d %s%s req=%s status=0x%x dt=%.0fms\n",
++            (int)isNet, (int)isDoc, isStart ? "START" : "",
++            isStop ? "STOP" : "", name.get(), (unsigned)aStatus,
++            g_nav_t0 > 0.0 ? now - g_nav_t0 : 0.0);
++  }
++  if (isNet) {
++    if (isStart) {
+       g_loading = true;
+-    } else if (aStateFlags & nsIWebProgressListener::STATE_STOP) {
++    } else if (isStop) {
+       g_loading = false;
+       UpdateNavState();
++      if (g_nav_t0 > 0.0) {
++        fprintf(stderr, "[FFX-EVT] net_stop total=%.0fms\n",
++                FfxNowMs() - g_nav_t0);
++        g_nav_t0 = 0.0;
++      }
+     }
+   }
+   return NS_OK;
+@@ -117,6 +195,8 @@
+     aLocation->GetSpec(spec);
+     strncpy(g_url, spec.get(), sizeof(g_url) - 1);
+     g_url[sizeof(g_url) - 1] = '\0';
++    fprintf(stderr, "[FFX-EVT] location %s dt=%.0fms\n", spec.get(),
++            g_nav_t0 > 0.0 ? FfxNowMs() - g_nav_t0 : 0.0);
+   }
+   return NS_OK;
+ }
+@@ -183,53 +263,168 @@
+   return NS_OK;
+ }
+ 
+-void UpdateNavState() {
++struct NavStateResult {
++  bool loading = false;
++  bool canBack = false;
++  bool canForward = false;
++  int busy = 0;
++  int ready = -1;
++  char url[2048] = {0};
++  char title[1024] = {0};
++};
++
++// 主线程直接读取当前 content docshell 的实时状态 (URL/标题/前进后退/加载中)。
++void ReadNavStateNow(NavStateResult* out) {
++  if (!out) return;
+   nsCOMPtr<nsIDocShell> content;
+-  if (NS_FAILED(GetActiveContentDocShell(getter_AddRefs(content)))) return;
+-  UpdateTitle(content);
++  if (NS_FAILED(GetActiveContentDocShell(getter_AddRefs(content))) ||
++      !content) {
++    return;
++  }
+   nsCOMPtr<nsIWebNavigation> nav = do_QueryInterface(content);
+   if (!nav) return;
+   bool b = false, f = false;
+   nav->GetCanGoBack(&b);
+-  g_canBack = b;
+   nav->GetCanGoForward(&f);
+-  g_canForward = f;
++  out->canBack = b;
++  out->canForward = f;
++  nsIDocShell::BusyFlags busy = content->GetBusyFlags();
++  out->busy = (int)busy;
++  out->loading =
++      (busy & (nsIDocShell::BUSY_FLAGS_BUSY |
++               nsIDocShell::BUSY_FLAGS_PAGE_LOADING)) != 0;
+   nsCOMPtr<nsIURI> uri;
+   if (NS_SUCCEEDED(nav->GetCurrentURI(getter_AddRefs(uri))) && uri) {
+     nsCString spec;
+     uri->GetSpec(spec);
+-    strncpy(g_url, spec.get(), sizeof(g_url) - 1);
++    strncpy(out->url, spec.get(), sizeof(out->url) - 1);
++    out->url[sizeof(out->url) - 1] = '\0';
++  }
++  nsCOMPtr<nsPIDOMWindowOuter> win = content->GetWindow();
++  if (win) {
++    mozilla::dom::Document* doc = win->GetExtantDoc();
++    if (doc) {
++      out->ready = (int)doc->GetReadyStateEnum();
++      nsAutoString title;
++      doc->GetTitle(title);
++      if (!title.IsEmpty()) {
++        NS_ConvertUTF16toUTF8 utf8(title);
++        strncpy(out->title, utf8.get(), sizeof(out->title) - 1);
++        out->title[sizeof(out->title) - 1] = '\0';
++      }
++    }
++  }
++}
++
++gboolean NavStatePollCallback(gpointer) {
++  NavStateResult res;
++  ReadNavStateNow(&res);
++  // 导航过程中 content docshell 可能被替换 (about: 页面/进程切换),
++  // 每拍检查并重挂监听, 否则请求级事件 (state/location) 丢失。
++  EnsureListenerAttached();
++  {
++    static int lastBusy = -1;
++    static int lastReady = -1;
++    static int lastStarts = 0;
++    static int lastStops = 0;
++    int starts = g_req_starts;
++    int stops = g_req_stops;
++    if (res.busy != lastBusy || res.ready != lastReady ||
++        starts != lastStarts || stops != lastStops) {
++      lastBusy = res.busy;
++      lastReady = res.ready;
++      lastStarts = starts;
++      lastStops = stops;
++      fprintf(stderr,
++              "[FFX-EVT] poll busy=%d ready=%s url=%s req=%d/%d slow=%d dt=%.0fms\n",
++              res.busy, FfxReadyName(res.ready), res.url, starts, stops,
++              (int)g_req_slow,
++              g_nav_t0 > 0.0 ? FfxNowMs() - g_nav_t0 : 0.0);
++    }
++  }
++  g_loading = res.loading;
++  g_canBack = res.canBack;
++  g_canForward = res.canForward;
++  ::UpdatePhoneUiState();
++  if (res.url[0]) {
++    strncpy(g_url, res.url, sizeof(g_url) - 1);
+     g_url[sizeof(g_url) - 1] = '\0';
+   }
++  if (res.title[0]) {
++    strncpy(g_title, res.title, sizeof(g_title) - 1);
++    g_title[sizeof(g_title) - 1] = '\0';
++  }
++  return G_SOURCE_CONTINUE;
++}
++
++guint g_nav_poll_source = 0;
++
++void StartNavStatePolling() {
++  if (g_nav_poll_source != 0) return;
++  g_nav_poll_source = g_timeout_add(250, NavStatePollCallback, nullptr);
+ }
+ 
+-// Attach a single web-progress listener to the chrome window's docshell
+-// (which aggregates loads across tabs). Main-thread only.
++void UpdateNavState() {
++  NavStateResult res;
++  ReadNavStateNow(&res);
++  g_loading = res.loading;
++  g_canBack = res.canBack;
++  g_canForward = res.canForward;
++  ::UpdatePhoneUiState();
++  if (res.url[0]) {
++    strncpy(g_url, res.url, sizeof(g_url) - 1);
++    g_url[sizeof(g_url) - 1] = '\0';
++  }
++  if (res.title[0]) {
++    strncpy(g_title, res.title, sizeof(g_title) - 1);
++    g_title[sizeof(g_title) - 1] = '\0';
++  }
++}
++
++// Attach a single web-progress listener to the active content docshell and
++// start the main-thread state poller. 之前挂在 chrome docshell 上收不到内容页
++// 事件; 且 GetNavState 不能从 ArkTS 线程同步等主线程 (会阻塞输入导致
++// APP_INPUT_BLOCK), 改由主线程 250ms 定时刷新缓存。Main-thread only.
++static nsIDocShell* g_listener_docshell = nullptr;
++
+ void EnsureListenerAttached() {
+-  if (g_listener) return;
+-  nsCOMPtr<nsIWindowMediator> wm =
+-      do_GetService(NS_WINDOWMEDIATOR_CONTRACTID);
+-  if (!wm) return;
+-  nsCOMPtr<mozIDOMWindowProxy> win;
+-  if (NS_FAILED(wm->GetMostRecentWindow(u"navigator:browser",
+-                                        getter_AddRefs(win))) ||
+-      !win) {
++  StartNavStatePolling();
++  nsCOMPtr<nsIDocShell> content;
++  if (NS_FAILED(GetActiveContentDocShell(getter_AddRefs(content))) ||
++      !content) {
+     return;
+   }
+-  nsPIDOMWindowOuter* outer = nsPIDOMWindowOuter::From(win);
+-  nsIDocShell* chromeDocShell = outer ? outer->GetDocShell() : nullptr;
+-  if (!chromeDocShell) return;
+-  nsCOMPtr<nsIInterfaceRequestor> req = do_QueryInterface(chromeDocShell);
+-  if (!req) return;
+-  nsCOMPtr<nsIWebProgress> progress;
+-  req->GetInterface(NS_GET_IID(nsIWebProgress), getter_AddRefs(progress));
++  // 切换标签后 content docshell 会变化, 必须重新挂监听, 否则导航状态停在旧标签。
++  if (g_listener && g_listener_docshell == content.get()) return;
++  // 158 的 web progress 在 CanonicalBrowsingContext 上 (nsDocShell 不再直接
++  // 暴露 nsIWebProgress 接口)。
++  nsCOMPtr<nsPIDOMWindowOuter> win = content->GetWindow();
++  RefPtr<mozilla::dom::BrowsingContext> bc =
++      win ? win->GetBrowsingContext() : nullptr;
++  RefPtr<mozilla::dom::CanonicalBrowsingContext> cbc =
++      bc ? bc->Canonical() : nullptr;
++  nsCOMPtr<nsIWebProgress> progress = cbc ? cbc->GetWebProgress() : nullptr;
+   if (!progress) return;
+   g_listener = new FFXWebProgressListener();
+-  progress->AddProgressListener(g_listener, nsIWebProgress::NOTIFY_ALL);
++  nsresult rv =
++      progress->AddProgressListener(g_listener, nsIWebProgress::NOTIFY_ALL);
++  g_listener_docshell = content.get();
++  fprintf(stderr, "[FFX-EVT] listener attached docshell=%p rv=0x%x\n",
++          (void*)content.get(), (unsigned)rv);
+ }
+ 
++static mozilla::Atomic<int> g_tab_count(1);
++static mozilla::Atomic<bool> g_secure(false);
++static mozilla::Atomic<int> g_zoom_percent(100);
++
+ }  // namespace
+ 
++// ---- 手机形态完整功能桥: 标签页数量/安全状态/缩放/切换 ----
++// 全部在 Gecko 主线程读取 live docshell / tab 状态并写入缓存, 供
++// libffxbridge 的 ArkTS 轮询非阻塞读取 (避免 APP_INPUT_BLOCK)。
++
++/* 多 Surface 阶段 6: ArkTS 子窗口标题栏的关闭按钮 → 关闭对应 Gecko
++ * 窗口（nsXULWindow 的 RequestWindowClose，走正常关窗流程）。 */
+ extern "C" FFX_GLUE_API void FirefoxOHOSCloseWidget(void* aWidget) {
+   if (!aWidget) {
+     return;
+@@ -246,6 +441,9 @@
+           (void*)win, (void*)listener, ok ? 1 : 0);
+ }
+ 
++/* 多 Surface 阶段 9: per-window title forwarding. nsWindow::SetTitle calls
++ * FirefoxOHOSWindowTitleChanged; the callback registered by libffxbridge
++ * maps the GtkWidget to a surfaceId and emits an ArkTS "title" event. */
+ typedef void (*ffx_title_cb_fn)(void* widget, const char* title);
+ static ffx_title_cb_fn g_ffx_title_cb = nullptr;
+ 
+@@ -260,6 +458,11 @@
+   }
+ }
+ 
++/* 多 Surface 阶段 11: browser fullscreen (F11 / View:FullScreen) forwarding.
++ * nsWindow::MakeFullScreen calls FirefoxOHOSWindowFullscreenChanged after
++ * gtk_window_fullscreen/unfullscreen; the registered callback makes the
++ * OHOS host window fullscreen (main: layoutFullScreen + hide decor, sub:
++ * resize to screen + hide its ArkTS title bar). */
+ typedef void (*ffx_fullscreen_cb_fn)(void* widget, int fullscreen);
+ static ffx_fullscreen_cb_fn g_ffx_fullscreen_cb = nullptr;
+ 
+@@ -275,6 +478,11 @@
+   }
+ }
+ 
++/* 多 Surface 阶段 11: F11 → 浏览器全屏。直接切 chrome 窗口的
++ * window.fullScreen：设置 mFullscreen、派发 fullscreen 事件（chrome
++ * 隐藏）并最终调用 widget->MakeFullScreen（OHOS 窗口铺满/还原）。这样
++ * 不依赖 Gecko 的 chrome 键盘焦点：单进程嵌入下 content 焦点时 F11
++ * 不会走 browser.xhtml 的 XUL key，而 Ctrl 快捷键可以。 */
+ extern "C" FFX_GLUE_API void FirefoxOHOSToggleFullscreenForWidget(
+     void* aWidget) {
+   nsWindow* win = nsWindow::FromGtkWidget((GtkWidget*)aWidget);
+@@ -333,6 +541,8 @@
+           (void*)win);
+ }
+ 
++/* 多 Surface 阶段 17: F5 按窗口重载。取该窗口 chrome docShell 的
++ * primary content shell（当前选中标签）→ nsIWebNavigation::Reload。 */
+ extern "C" FFX_GLUE_API void FirefoxOHOSReloadWidget(void* aWidget) {
+   nsWindow* win = nsWindow::FromGtkWidget((GtkWidget*)aWidget);
+   if (!win) {
+@@ -356,6 +566,8 @@
+           (void*)win, (int)rv);
+ }
+ 
++/* 多 Surface 阶段 22: Ctrl++/Ctrl+-/Ctrl+0 页面缩放。取该窗口 chrome
++ * docShell 的 PresContext，按 delta 调整 full zoom（与桌面 Firefox 一致）。 */
+ extern "C" FFX_GLUE_API void FirefoxOHOSZoomWidget(void* aWidget, float aDelta) {
+   nsWindow* win = nsWindow::FromGtkWidget((GtkWidget*)aWidget);
+   if (!win) {
+@@ -364,6 +576,7 @@
+   }
+   nsIWidgetListener* listener = win->GetWidgetListener();
+   nsIAppWindow* appWin = listener ? listener->GetAppWindow() : nullptr;
++  // BUG-158-83: the chrome docShell's PresContext is the browser UI, so
+   // SetZoom on it did nothing to the page (and nsDocShell::SetZoom itself is
+   // NS_ERROR_NOT_IMPLEMENTED). Use the selected tab's content docShell and
+   // set fullZoom on its BrowsingContext (same path as browser.fullZoom).
+@@ -397,6 +610,9 @@
+           (void*)win, oldZoom, zoom);
+ }
+ 
++/* 多 Surface 阶段 23: Ctrl+F 查找栏等 chrome 命令。嵌入下单进程 content
++ * 焦点时 chrome XUL key 收不到按键（与 F11/F5 同因）；经
++ * nsICommandManager.doCommand 直接执行 chrome 命令（焦点无关）。 */
+ extern "C" FFX_GLUE_API void FirefoxOHOSDoCommandWidget(void* aWidget,
+                                                    const char* aCommand) {
+   nsWindow* win = nsWindow::FromGtkWidget((GtkWidget*)aWidget);
+@@ -425,6 +641,9 @@
+ 
+ extern "C" FFX_GLUE_API void FirefoxOHOSLoadURI(const char* aURL) {
+   if (!aURL) return;
++  g_nav_t0 = FfxNowMs();
++  fprintf(stderr, "[FFX-EVT] load_uri url=%s t0=%.0f\n", aURL,
++          (double)g_nav_t0);
+   fprintf(stderr, "[FFX-GLUE] FirefoxOHOSLoadURI: %s\n", aURL);
+   nsCString urlStr(aURL);
+   NS_DispatchToMainThread(NS_NewRunnableFunction("FFXNavigate", [urlStr]() {
+@@ -459,6 +678,53 @@
+   }));
+ }
+ 
++extern "C" FFX_GLUE_API void FirefoxOHOSOpenURIInNewTab(const char* aURL) {
++  if (!aURL) return;
++  fprintf(stderr, "[FFX-GLUE] FirefoxOHOSOpenURIInNewTab: %s\n", aURL);
++  nsCString urlStr(aURL);
++  NS_DispatchToMainThread(NS_NewRunnableFunction("FFXOpenNewTab", [urlStr]() {
++    EnsureListenerAttached();
++    nsCOMPtr<nsIWindowMediator> wm =
++        do_GetService(NS_WINDOWMEDIATOR_CONTRACTID);
++    if (!wm) {
++      fprintf(stderr, "[FFX-GLUE] OpenURIInNewTab: WindowMediator 缺失\n");
++      return;
++    }
++    nsCOMPtr<mozIDOMWindowProxy> win;
++    if (NS_FAILED(wm->GetMostRecentWindow(u"navigator:browser",
++                                          getter_AddRefs(win))) ||
++        !win) {
++      fprintf(stderr, "[FFX-GLUE] OpenURIInNewTab: 无浏览器窗口\n");
++      return;
++    }
++    nsPIDOMWindowOuter* outer = nsPIDOMWindowOuter::From(win);
++    nsGlobalWindowOuter* chromeOuter =
++        outer ? nsGlobalWindowOuter::Cast(outer) : nullptr;
++    if (!chromeOuter || !chromeOuter->IsChromeWindow()) {
++      fprintf(stderr, "[FFX-GLUE] OpenURIInNewTab: chrome window 不可用\n");
++      return;
++    }
++    nsCOMPtr<nsIBrowserDOMWindow> bdw = chromeOuter->GetBrowserDOMWindow();
++    if (!bdw) {
++      fprintf(stderr, "[FFX-GLUE] OpenURIInNewTab: BrowserDOMWindow 缺失\n");
++      return;
++    }
++    nsCOMPtr<nsIURI> uri;
++    if (NS_FAILED(NS_NewURI(getter_AddRefs(uri), urlStr))) {
++      fprintf(stderr, "[FFX-GLUE] OpenURIInNewTab: NS_NewURI 失败 for %s\n",
++              urlStr.get());
++      return;
++    }
++    nsCOMPtr<nsIPrincipal> principal = nsContentUtils::GetSystemPrincipal();
++    RefPtr<mozilla::dom::BrowsingContext> bc;
++    nsresult rv = bdw->OpenURI(
++        uri, nullptr, nsIBrowserDOMWindow::OPEN_NEWTAB_FOREGROUND,
++        nsIBrowserDOMWindow::OPEN_EXTERNAL, principal, nullptr,
++        getter_AddRefs(bc));
++    fprintf(stderr, "[FFX-GLUE] OpenURIInNewTab: rv=0x%x\n", (unsigned)rv);
++  }));
++}
++
+ extern "C" FFX_GLUE_API void FirefoxOHOSInitNav() {
+   // Attach the web-progress listener (so GetNavState reflects the real current
+   // URL) and refresh nav state immediately. Must run on the main thread.
+@@ -473,6 +739,8 @@
+                                                    bool* aCanForward,
+                                                    char* aUrl,
+                                                    size_t aUrlCap) {
++  // 仅读取主线程 250ms 定时器刷新的缓存, 不在调用线程等待主线程
++  // (同步 dispatch 会阻塞 ArkTS 输入线程, 触发 APP_INPUT_BLOCK)。
+   if (aLoading) *aLoading = g_loading;
+   if (aCanBack) *aCanBack = g_canBack;
+   if (aCanForward) *aCanForward = g_canForward;
+@@ -499,6 +767,110 @@
+   }
+ }
+ 
++// 读取当前活动标签所在窗口的 tabs 数组长度 (gBrowser.tabs.length)。
++// 通过 nsIWindowMediator 找 navigator:browser 窗口, 再经 JS 反射调用
++// chrome 全局 gBrowser; 若不可用则退回 BrowsingContext 子级计数。
++static int CountTabsOnMainThread() {
++  // 统计 navigator:browser 窗口数; 单窗口多标签须以 tabbrowser 为准,
++  // 这里用 BrowsingContext::GetChildren() 统计内容浏览上下文的顶层标签数
++  // (Firefox 158 已废弃 nsIDocShellTreeItem 的父子遍历)。
++  nsCOMPtr<nsIWindowMediator> wm = do_GetService(NS_WINDOWMEDIATOR_CONTRACTID);
++  if (!wm) return g_tab_count;
++  nsCOMPtr<mozIDOMWindowProxy> topWin;
++  if (NS_FAILED(wm->GetMostRecentWindow(u"navigator:browser",
++                                        getter_AddRefs(topWin))) ||
++      !topWin) {
++    return g_tab_count;
++  }
++  nsPIDOMWindowOuter* outer = nsPIDOMWindowOuter::From(topWin);
++  nsIDocShell* chromeShell = outer ? outer->GetDocShell() : nullptr;
++  if (!chromeShell) return g_tab_count;
++  nsCOMPtr<nsIDocShellTreeOwner> owner;
++  chromeShell->GetTreeOwner(getter_AddRefs(owner));
++  nsCOMPtr<nsIDocShellTreeItem> primary;
++  if (owner) owner->GetPrimaryContentShell(getter_AddRefs(primary));
++  nsCOMPtr<nsIDocShell> primaryShell = do_QueryInterface(primary);
++  nsCOMPtr<nsPIDOMWindowOuter> contentWin =
++      primaryShell ? primaryShell->GetWindow() : nullptr;
++  RefPtr<mozilla::dom::BrowsingContext> contentBc =
++      contentWin ? contentWin->GetBrowsingContext() : nullptr;
++  if (contentBc) {
++    RefPtr<mozilla::dom::BrowsingContext> top = contentBc->Top();
++    if (top) {
++      uint32_t n = top->Children().Length();
++      if (n > 0) return (int)n;
++    }
++  }
++  return 1;
++}
++
++// 主线程刷新手机 UI 所需的扩展状态。
++extern "C" void UpdatePhoneUiState() {
++  g_tab_count = CountTabsOnMainThread();
++  nsCOMPtr<nsIDocShell> content;
++  if (NS_FAILED(GetActiveContentDocShell(getter_AddRefs(content))) || !content) {
++    return;
++  }
++  // 安全状态: 从 content 的 Document URI scheme 判断 https/about/file
++  nsCOMPtr<nsPIDOMWindowOuter> win = content->GetWindow();
++  if (win) {
++    mozilla::dom::Document* doc = win->GetExtantDoc();
++    nsCOMPtr<nsIURI> uri = doc ? doc->GetDocumentURI() : nullptr;
++    if (uri) {
++      nsAutoCString scheme;
++      uri->GetScheme(scheme);
++      g_secure = scheme.EqualsLiteral("https") ||
++                 scheme.EqualsLiteral("about") ||
++                 scheme.EqualsLiteral("file");
++    }
++    RefPtr<mozilla::dom::BrowsingContext> bc = win->GetBrowsingContext();
++    if (bc) {
++      g_zoom_percent = (int)(bc->FullZoom() * 100.0f + 0.5f);
++    }
++  }
++}
++
++extern "C" FFX_GLUE_API void FirefoxOHOSGetPhoneUiState(int* aTabCount,
++                                                       bool* aSecure,
++                                                       int* aZoomPercent) {
++  // 只读主线程定时刷新的缓存
++  if (aTabCount) *aTabCount = g_tab_count;
++  if (aSecure) *aSecure = g_secure;
++  if (aZoomPercent) *aZoomPercent = g_zoom_percent;
++}
++
++extern "C" FFX_GLUE_API void FirefoxOHOSSetZoom(float aZoom) {
++  NS_DispatchToMainThread(NS_NewRunnableFunction("FFXSetZoom", [aZoom]() {
++    nsCOMPtr<nsIDocShell> content;
++    if (NS_FAILED(GetActiveContentDocShell(getter_AddRefs(content))) || !content) return;
++    nsCOMPtr<nsPIDOMWindowOuter> win = content->GetWindow();
++    RefPtr<mozilla::dom::BrowsingContext> bc =
++        win ? win->GetBrowsingContext() : nullptr;
++    if (bc) {
++      float z = aZoom < 0.3f ? 0.3f : (aZoom > 5.0f ? 5.0f : aZoom);
++      (void)bc->SetFullZoom(z);
++      g_zoom_percent = (int)(z * 100.0f + 0.5f);
++    }
++  }));
++}
++
++// 通过 chrome 命令管理器执行桌面 Firefox 命令 (不依赖焦点),
++// 供手机 UI 调用与桌面版一致的全部命令 (书签/历史/同步/阅读模式/打印等)。
++extern "C" FFX_GLUE_API void FirefoxOHOSRunChromeCommand(const char* aCommand) {
++  if (!aCommand) return;
++  nsCString cmd(aCommand);
++  NS_DispatchToMainThread(NS_NewRunnableFunction("FFXRunChromeCommand", [cmd]() {
++    nsCOMPtr<nsIWindowMediator> wm = do_GetService(NS_WINDOWMEDIATOR_CONTRACTID);
++    nsCOMPtr<mozIDOMWindowProxy> win;
++    if (!wm || NS_FAILED(wm->GetMostRecentWindow(u"navigator:browser",
++                                                 getter_AddRefs(win))) || !win) return;
++    nsPIDOMWindowOuter* outer = nsPIDOMWindowOuter::From(win);
++    nsIDocShell* chromeShell = outer ? outer->GetDocShell() : nullptr;
++    nsCommandManager* cmdMgr = chromeShell ? chromeShell->GetCommandManager() : nullptr;
++    if (cmdMgr) cmdMgr->DoCommand(cmd.get(), nullptr, nullptr);
++  }));
++}
++
+ // ---- 导航控制 (goBack / goForward / reload / stop) ----
+ // 全部派发到 Gecko 主线程, 通过 nsIWebNavigation 调用。
+ // 不能直接调用: Gecko 的 docshell API 是 main-thread only, 而
+@@ -546,6 +918,7 @@
+   }));
+ }
+ 
++// ---- OpenHarmony FilePicker 桥 (BUG-158-28) ----
+ // Gecko nsFilePicker(__OHOS__) ⇄ ArkTS DocumentViewPicker 的 libxul 侧入口。
+ // libffxbridge 启动时 dlsym FirefoxOHOSFilePickerSetEmitter 注入发射器
+ // (内部走 napi 线程安全函数投递到 JS 线程); ArkTS 选择完成后 dlsym 调
+@@ -564,6 +937,7 @@
+   if (g_fp_emit && aJSON) g_fp_emit(aJSON);
+ }
+ 
++// 多 Surface 阶段 2: 第二个浏览器窗口创建时请 ArkTS 建一个 OHOS 子窗口。
+ // 复用 file-picker 的事件通道（ArkTS FilePickerUtil 分发 'newwindow'）。
+ extern "C" FFX_GLUE_API void FirefoxOHOSWindowRequestEmit(void) {
+   if (g_fp_emit) g_fp_emit("{\"event\":\"newwindow\"}");
+diff --git a/widget/gtk/nsWindow.cpp b/widget/gtk/nsWindow.cpp
+--- a/widget/gtk/nsWindow.cpp
++++ b/widget/gtk/nsWindow.cpp
+@@ -5,10 +5,13 @@
+ #include "nsWindow.h"
+ 
+ #ifdef __OHOS__
++// 多 Surface 阶段 2: implemented in FFXBridgeGlue.cpp (same library); asks
+ // ArkTS to create an OHOS sub-window for a secondary Gecko toplevel.
+ // File-scope declaration: the OHOS clang rejects block-scope linkage specs.
+ extern "C" void FirefoxOHOSWindowRequestEmit(void);
++// 多 Surface 阶段 9: per-window title → ArkTS 标题栏（FFXBridgeGlue.cpp）。
+ extern "C" void FirefoxOHOSWindowTitleChanged(void* aWidget, const char* aTitle);
++// 多 Surface 阶段 11: browser fullscreen → ArkTS 宿主窗口（FFXBridgeGlue.cpp）。
+ extern "C" void FirefoxOHOSWindowFullscreenChanged(void* aWidget, int aFullscreen);
+ #endif
+ #ifdef MOZ_X11
+@@ -727,6 +730,7 @@
+     int32_t tiltX = int32_t(NS_round(value * 90));
+     if (gdk_event_get_axis(aEvent, GDK_AXIS_YTILT, &value)) {
+       int32_t tiltY = int32_t(NS_round(value * 90));
++      // OpenHarmony port (BUG-158-13): Maybe::emplace forwards to a
+       // parenthesized placement-new T(...), which fails for aggregates on
+       // clang 15 (P0960). Brace-initialize the aggregate explicitly.
+       aGeckoEvent.mTilt.emplace(WidgetPointerHelper::Tilt{tiltX, tiltY});
+@@ -1667,6 +1671,7 @@
+ }
+ 
+ #ifdef __OHOS__
++// BUG-146-15: the OpenHarmony GDK backend builds with neither MOZ_X11 nor
+ // MOZ_WAYLAND, so nothing updated mClientArea from the actual window
+ // geometry after an external resize (WMS drag of a free-window edge):
+ // RecomputeBounds saw old == new client area, DispatchResized() never ran,
+@@ -1967,6 +1972,7 @@
+   gtk_window_set_title(GTK_WINDOW(mShell), (const char*)titleUTF8.get());
+ 
+ #ifdef __OHOS__
++  /* 多 Surface 阶段 9: 把每个窗口的标题同步给它的 ArkTS 标题栏。 */
+   FirefoxOHOSWindowTitleChanged(GetGtkWidget(), (const char*)titleUTF8.get());
+ #endif
+ 
+@@ -4435,6 +4441,7 @@
+     // Place them immediately on X11 and save initial popup position
+     // on Wayland as we place Wayland popup on show.
+     //
++    // BUG-158-43: the OHOS backend behaves like X11 here (GDK_WINDOW_TEMP
+     // override-redirect popup positioned by us, no window manager). It used
+     // to fall through both branches, so the initial position only ever
+     // reached GDK when some later Resize()/Move() happened to change a
+@@ -4459,7 +4466,9 @@
+     g_object_unref(group);
+ 
+ #ifdef __OHOS__
++    // 多 Surface 阶段 2: 第一个 toplevel 是主浏览器窗口（已有 XComponent
+     // surface）；后续 toplevel 请 ArkTS 建 OHOS 子窗口，其 XComponent
++    // surface 到达后由 GDK 绑定到该窗口（见 PORTING §12）。
+     static int sOhosToplevelCount = 0;
+     if (++sOhosToplevelCount > 1) {
+       FirefoxOHOSWindowRequestEmit();
+@@ -4643,6 +4652,7 @@
+ 
+   g_signal_connect(mShell, "destroy", G_CALLBACK(widget_destroy_cb), nullptr);
+ 
++  // BUG-158-47 v11 (2026-11-13): popup windows MUST also get an
+   // IMContext. Without it GetNativeTextEventDispatcherListener()
+   // returns null, TextEventDispatcher::BeginNativeInputTransaction()
+   // fails, and every key event dispatched into a popup is dropped
+@@ -4866,6 +4876,7 @@
+ 
+   // Set position to hidden window on X11 may fail, so save the position
+   // and move it when it's shown.
++  // BUG-158-43: same for the OHOS backend — the GDK window is a bare
+   // override-redirect shell with no window manager, so a move requested while
+   // it is still unmapped would be undone by the (0,0) creation geometry.
+   if (aMoved && (GdkIsX11Display() || GdkIsOHOSDisplay()) && IsPopup() &&
+@@ -5429,6 +5440,10 @@
+   }
+ 
+ #ifdef __OHOS__
++  /* 多 Surface 阶段 11: OHOS has no WM to change the host window; let the
++   * ArkTS side enter/leave fullscreen (decor/bars/layout or sub-window
++   * geometry). GDK's fullscreen vfunc also emits GDK_WINDOW_STATE so the
++   * browser chrome hides/shows. */
+   FirefoxOHOSWindowFullscreenChanged(GetGtkWidget(), aFullScreen ? 1 : 0);
+ #endif
+ 
+@@ -6578,11 +6593,13 @@
+ #endif /* #ifdef ACCESSIBILITY */
+ 
+ #ifdef __OHOS__
++// BUG-038: OHOS embedding (firefox_bridge) dlsym's this variable and writes
+ // its callback in; nsWindow::SetInputContext invokes it whenever the IME
+ // state flips with the editable focus (address bar / text field).
+ extern "C" __attribute__((visibility("default"))) void (*gdk_ohos_notify_ime_focus)(
+     bool enabled) = nullptr;
+ 
++// BUG-158-48 ②: Non-zero while a XUL Panel-type popup (≡ menu, settings
+ // panel, ...) is open — maintained by layout/xul's nsXULPopupManager
+ // (linked into the same binary). While non-zero, SetInputContext suppresses
+ // the soft-keyboard "show" so a web page's auto-focused input field cannot
+@@ -6592,6 +6609,7 @@
+ extern "C" __attribute__((visibility("default"))) int32_t
+     g_ohos_interactive_popup_open = 0;
+ 
++// BUG-158-48 ②: 打开的 chrome 面板文档 (Document*) 指针, 由 layout/xul 的
+ // nsXULPopupManager 在 Panel 打开时写入、最后一个 Panel 关闭时清空.
+ // 面板打开期间 nsFocusManager::SetFocusInner 用它把 DOM 焦点钉在 chrome
+ // 面板文档上: 网页 (如百度搜索框) 的自动重聚焦不得把焦点移到 content
+@@ -6607,20 +6625,48 @@
+     return;
+   }
+   mIMContext->SetInputContext(this, &aContext, &aAction);
++  // BUG-038: OHOS 软键盘自动弹出钩子 —— IME 状态随可编辑框焦点切换
+   // (地址栏/文本框 ENABLED, 失焦 DISABLED), 经导出函数通知 OHOS 侧
+   // attach+ShowKeyboard / Hide+Detach。桌面 GTK 后端无此需求, OHOS 专用。
+ #ifdef __OHOS__
++  // BUG-158-30: popup(菜单/下拉/tooltip)不驱动软键盘——点击菜单打开的
+   // popup nsWindow 会以 Enabled 的 IMEState 走到这里, 造成"点菜单即弹
+   // 键盘"; 软键盘只应由主窗口内容(地址栏/网页输入框)的焦点状态驱动。
+   if (!IsPopup() && gdk_ohos_notify_ime_focus) {
+     bool enabled = aContext.mIMEState.mEnabled == IMEEnabled::Enabled ||
+                    aContext.mIMEState.mEnabled == IMEEnabled::Password;
++    // BUG-158-48 ②: 面板型 popup (≡ 菜单等) 打开期间, 网页输入框 (如百度
+     // 搜索框自动聚焦) 重新聚焦会经这里请求弹 OSK → 硬件按键被路由到 IME,
+     // chrome 菜单收不到 Down/Enter. 面板打开期间强制 OSK 关闭 (允许 hide,
+     // 抑制 show); 面板关闭 (计数归零) 后恢复正常行为.
+     if (enabled && g_ohos_interactive_popup_open > 0) {
+       enabled = false;
+     }
++    // BUG-158-96: 仅用户交互触发的可编辑焦点才自动弹 OSK；页面/界面脚本
++    // 自动聚焦 (如 about:preferences 加载即 focus 搜索框) 不弹软键盘——OHOS
++    // 上 OSK 是覆盖层, 会遮挡窗口底部并把硬件按键路由进 IME。判定参考
++    // Android GeckoEditableSupport: 排除 LONGPRESS 与键盘操作 (Ctrl+T/Ctrl+L
++    // 聚焦地址栏、Tab 切换焦点不应弹 OSK)，其余要求本次动作是用户输入或文档
++    // 已处理过用户输入 (hasHandledUserInput 区分脚本自动聚焦与用户点击后的
++    // 焦点转交，如新标签页搜索框点击 handoff 到地址栏)。
++    if (enabled) {
++      bool userAction =
++          aAction.mCause != InputContextAction::CAUSE_LONGPRESS &&
++          aAction.mCause != InputContextAction::CAUSE_KEY &&
++          aAction.mCause !=
++              InputContextAction::CAUSE_UNKNOWN_DURING_KEYBOARD_INPUT &&
++          (aAction.IsHandlingUserInput() || aContext.mHasHandledUserInput);
++      if (!userAction) {
++        enabled = false;
++      }
++    }
++    fprintf(stderr,
++            "[FFX-IME] SetInputContext cause=%d focus=%d handled=%d "
++            "hasHandled=%d enabled=%d\n",
++            static_cast<int>(aAction.mCause),
++            static_cast<int>(aAction.mFocusChange),
++            aAction.IsHandlingUserInput() ? 1 : 0,
++            aContext.mHasHandledUserInput ? 1 : 0, enabled ? 1 : 0);
+     gdk_ohos_notify_ime_focus(enabled);
+   }
+ #endif
+@@ -6781,6 +6827,7 @@
+       delegate ? delegate->AsPlatformSpecificDelegate() : nullptr;
+ 
+ #ifdef __OHOS__
++  // OHOS (BUG-158-23): 146 drove first presentation from
+   // nsWindow::ResumeCompositorImpl(), which 158 upstream removed; the only
+   // surviving SendResume site is X11-gated. The OHOS GDK backend is neither
+   // X11 nor Wayland, so without this branch the render thread stays paused
+@@ -7409,6 +7456,7 @@
+ }
+ 
+ #ifdef __OHOS__
++// BUG-158-22: 158 upstream split the monolithic nsWindow into nsWindowX11 /
+ // nsWindowWayland subclasses, and the static factory CreateWindow() below only
+ // instantiates a window under MOZ_X11 / MOZ_WAYLAND. The OpenHarmony GDK
+ // backend is neither (gdkconfig.h undefines every GDK_WINDOWING_* macro and
+diff --git a/widget/gtk/WindowSurfaceOHOS.cpp b/widget/gtk/WindowSurfaceOHOS.cpp
+--- a/widget/gtk/WindowSurfaceOHOS.cpp
++++ b/widget/gtk/WindowSurfaceOHOS.cpp
+@@ -22,6 +22,10 @@
+ #include <gdk/gdkcairo.h>
+ #include <cairo.h>
+ 
++extern "C" __attribute__((visibility("default"))) void
++ gdk_ohos_paint_window_surface(void* aWindow, void* aSrcSurface, int aDstW,
++                              int aDstH);
++
+ namespace mozilla {
+ namespace widget {
+ 
+@@ -39,6 +43,7 @@
+   // latest dirty rect visible, and that rect got stretched over the whole
+   // window on blit ("controls suddenly enlarge on tap").
+   //
++  // BUG-146-15: size the surface to the toplevel window, not the dirty
+   // region. A region-sized surface could only GROW, so after a window
+   // SHRINK the blit kept scaling the oversize (stale) surface into the
+   // smaller window — content squashed plus a garbage band. A window resize
+@@ -123,7 +128,10 @@
+           "[OHOS-DIAG] Commit: scheduling main-thread blit of %dx%d surface\n",
+           data->surf->Width(), data->surf->Height());
+ 
+-  g_idle_add(
++  // 用 G_PRIORITY_DEFAULT 而非 idle 优先级: popup 存活期间 30Hz overlay 循环
++  // 持续占用主线程, idle 优先级回调会被饿死 (弹层表面迟迟不更新)。
++  g_idle_add_full(
++      G_PRIORITY_DEFAULT,
+       [](gpointer user) -> gboolean {
+         std::unique_ptr<OhosBlitData> d(static_cast<OhosBlitData*>(user));
+         GdkWindow* win = d->win;
+@@ -155,34 +163,18 @@
+                 "[OHOS-DIAG] main-thread blit: gdkwin %dx%d scale %d, src %dx%d\n",
+                 dw, dh, scale, srcSurf->Width(), srcSurf->Height());
+ 
+-        // gdk_window_begin_paint_rect / gdk_cairo_create are deprecated in GDK 3
+-        // but are exactly what the OpenHarmony backend expects.
+-#pragma GCC diagnostic push
+-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+-        GdkRectangle paintRect = {0, 0, dw, dh};
+-        gdk_window_begin_paint_rect(win, &paintRect);
+-
+-        cairo_t* cr = gdk_cairo_create(win);
+-        if (cr) {
+-          // The compositor renders at device resolution but the toplevel
+-          // backing surface is logical size. Reset any GDK scale transform and
+-          // map the source onto the full logical canvas.
+-          cairo_identity_matrix(cr);
+-          cairo_scale(cr, (double)dw / (double)srcSurf->Width(),
+-                      (double)dh / (double)srcSurf->Height());
+-          cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+-          cairo_set_source_surface(cr, srcSurf->CairoSurface(), 0, 0);
+-          cairo_paint(cr);
+-          cairo_destroy(cr);
+-        }
+-        gdk_window_end_paint(win);
+-#pragma GCC diagnostic pop
++        // 直接写窗口 backing surface (impl->surface): gdk_window_begin_paint_rect
++        // + gdk_cairo_create 会把 paint region 与 window->clip_region 求交, 而
++        // popup (GDK_WINDOW_TEMP) 窗口的 clip_region 为空 → 绘制被完全裁剪,
++        // 弹层表面始终空白 (ink=0, 菜单/扩展安装确认面板不可见)。
++        gdk_ohos_paint_window_surface(win, srcSurf->CairoSurface(), dw, dh);
+ 
+         fprintf(stderr,
+-                "[OHOS-DIAG] main-thread blit done, end_paint called\n");
++                "[OHOS-DIAG] main-thread blit done, surface painted\n");
+         return G_SOURCE_REMOVE;
+       },
+-      data);
++      data,
++      nullptr);
+ }
+ 
+ }  // namespace widget
+diff --git a/widget/gtk/MPRISServiceHandler.cpp b/widget/gtk/MPRISServiceHandler.cpp
+--- a/widget/gtk/MPRISServiceHandler.cpp
++++ b/widget/gtk/MPRISServiceHandler.cpp
+@@ -9,74 +9,6 @@
+ #  define OHOS_HAS_DBUS 1
+ #endif
+ 
+-#ifdef MOZ_ENABLE_DBUS
+-#  define OHOS_HAS_DBUS 1
+-#endif
+-
+-#ifdef MOZ_ENABLE_DBUS
+-#  define OHOS_HAS_DBUS 1
+-#endif
+-
+-#ifdef MOZ_ENABLE_DBUS
+-#  define OHOS_HAS_DBUS 1
+-#endif
+-
+-#ifdef MOZ_ENABLE_DBUS
+-#  define OHOS_HAS_DBUS 1
+-#endif
+-
+-#ifdef MOZ_ENABLE_DBUS
+-#  define OHOS_HAS_DBUS 1
+-#endif
+-
+-#ifdef MOZ_ENABLE_DBUS
+-#  define OHOS_HAS_DBUS 1
+-#endif
+-
+-#ifdef MOZ_ENABLE_DBUS
+-#  define OHOS_HAS_DBUS 1
+-#endif
+-
+-#ifdef MOZ_ENABLE_DBUS
+-#  define OHOS_HAS_DBUS 1
+-#endif
+-
+-#ifdef MOZ_ENABLE_DBUS
+-#  define OHOS_HAS_DBUS 1
+-#endif
+-
+-#ifdef MOZ_ENABLE_DBUS
+-#  define OHOS_HAS_DBUS 1
+-#endif
+-
+-#ifdef MOZ_ENABLE_DBUS
+-#  define OHOS_HAS_DBUS 1
+-#endif
+-
+-#ifdef MOZ_ENABLE_DBUS
+-#  define OHOS_HAS_DBUS 1
+-#endif
+-
+-#ifdef MOZ_ENABLE_DBUS
+-#  define OHOS_HAS_DBUS 1
+-#endif
+-
+-#ifdef MOZ_ENABLE_DBUS
+-#  define OHOS_HAS_DBUS 1
+-#endif
+-
+-#ifdef MOZ_ENABLE_DBUS
+-#  define OHOS_HAS_DBUS 1
+-#endif
+-
+-#ifdef MOZ_ENABLE_DBUS
+-#  define OHOS_HAS_DBUS 1
+-#endif
+-
+-#ifdef MOZ_ENABLE_DBUS
+-#  define OHOS_HAS_DBUS 1
+-#endif
+-
+ #include <stdint.h>
+ 
+ #include <unordered_map>

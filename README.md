@@ -170,6 +170,7 @@ hdc install build/dist/Firefox-158.0.hap
 | `--no-fetch` | 跳过下载步骤 |
 | `--rebuild` | 从头重新编译依赖栈 |
 | `--jobs N` | 并行任务数（默认 `nproc`） |
+| `--abi arm64\|x86_64\|both` | 目标架构（默认 `arm64`；`both` 同时构建并打包双架构 HAP） |
 
 也可以单独执行某一层：
 
@@ -297,7 +298,8 @@ build-hap.sh ──> openharmony/hap/entry/src/main/cpp/libs/<abi>/ ──┘
 
 ### HAP
 
-`build-hap.sh` 把引擎、GTK3 和 FFmpeg 的库收集到
+`build-hap.sh` 默认同时打包 `arm64-v8a` 与 `x86_64`（可用 `-a arm64|x86_64|both`
+或 `OHOS_ABIS` 覆盖，缺失引擎产物的 ABI 会自动跳过），把引擎、GTK3 和 FFmpeg 的库收集到
 `openharmony/hap/entry/src/main/cpp/libs/<abi>/`，将 `SONAME` 与 `DT_NEEDED`
 规范化为裸名（加载器按加载名去重，`libgtk-3.so` 与 `libgtk-3.so.0` 混用会重复
 加载并拆散 GDK 单例），剥离符号表，把 Gecko 运行期资源复制到
@@ -330,9 +332,12 @@ FFmpeg 的库保留带版本的 soname（`libavcodec.so.62`、`libavutil.so.60`�
 | `0005-audio-ohaudio-backend.patch` | cubeb 的 OHAudio 播放后端 |
 | `0006-xre-uriloader-docshell.patch` | 单进程启动、下载、文件选择器 |
 | `0007-browser-ui-ohos.patch` | 浏览器界面适配 |
+| `0008-ohos-158.0.8-fixes.patch` | 手机形态桥接、about 页首帧优化（JIT RWX）、扩展安装弹层修复 |
 
 依赖补丁为 fribidi、gdk-pixbuf、glib、GTK3、harfbuzz、libffi、libpng、pango
-添加 OpenHarmony 构建支持。其中 GTK3 补丁新增 `gdk/ohos/` 后端。
+添加 OpenHarmony 构建支持。其中 GTK3 补丁新增 `gdk/ohos/` 后端；
+`deps/gtk3/0002-ohos-popup-render-x86_64.patch` 修复 XUL popup 表面绘制并支持
+x86_64 sysroot 库路径。
 
 ---
 

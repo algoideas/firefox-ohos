@@ -25,6 +25,7 @@ export default class EntryAbility extends UIAbility {
 
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     this.logger.info('onCreate: Firefox browser starting');
+    // BUG-158-61: Downloads 面板 "打开" → viewData 需要 UIAbilityContext。
     try {
       FilePickerUtil.setContext(this.context);
     } catch (e) {
@@ -64,9 +65,19 @@ export default class EntryAbility extends UIAbility {
         } catch (e) {
           hilog.warn(DOMAIN, TAG, 'raw omni.ja size failed: %{public}s', `${e}`);
         }
+        // browser/omni.ja 是 chrome UI 资源（browser.xhtml 等），与根 omni.ja
+        // 独立构建；只统计根 omni.ja 会在 chrome 变化时误判为未更新。
+        let browserRawLen = 0;
+        try {
+          const fd2 = rm.getRawFdSync(`${RAWFILE_DISTRO_ROOT}/browser/omni.ja`);
+          browserRawLen = fd2.length;
+          rm.closeRawFdSync(`${RAWFILE_DISTRO_ROOT}/browser/omni.ja`);
+        } catch (e) {
+          hilog.warn(DOMAIN, TAG, 'raw browser/omni.ja size failed: %{public}s', `${e}`);
+        }
         /* 版本 + 关键资源长度：开发构建版本号不变但 omni.ja 变化时也能
          * 触发重新拷贝，避免运行过期 chrome。 */
-        stamp = `${info.versionCode}.${info.versionName}.${rawLen}`;
+        stamp = `${info.versionCode}.${info.versionName}.${rawLen}.${browserRawLen}`;
       } catch (e) {
         hilog.warn(DOMAIN, TAG, 'bundle info failed: %{public}s', `${e}`);
       }
@@ -186,6 +197,7 @@ export default class EntryAbility extends UIAbility {
   }
 
   onWindowStageCreate(windowStage: window.WindowStage): void {
+    /* 阶段 17: Ctrl+Q（bridge → emitter）→ 正常结束 Ability。 */
     const quitEvent: emitter.InnerEvent = { eventId: QUIT_EVENT_ID };
     emitter.on(quitEvent, (data: emitter.EventData) => {
       this.logger.info('quit requested (Ctrl+Q)');
@@ -193,6 +205,7 @@ export default class EntryAbility extends UIAbility {
         this.logger.error(`terminateSelf failed: ${e.message}`);
       });
     });
+    // 多 Surface 阶段 2：后续 native 请求通过它创建子窗口。
     try {
       WindowUtil.setStage(windowStage);
     } catch (e) {
@@ -215,6 +228,11 @@ export default class EntryAbility extends UIAbility {
         const wid: number = win.getWindowProperties().id;
         const ok: boolean = ffxbridge.setImeConfig(wid);
         this.logger.info(`setImeConfig windowId=${wid} ok=${ok}`);
+        // 屏幕旋转 / 折叠屏展开折叠 / 自由窗口缩放 → 通知页面重算手机/桌面形态
+        win.on('windowSizeChange', (_size: window.Size) => {
+          emitter.emit({ eventId: 1007 }, { data: { reason: 'resize' } });
+        });
+        // BUG-158-33: 点击窗口外 (桌面/他窗) 本窗口失焦时, GTK 侧收不到
         // focus-out 事件, 打开的菜单 (popup) 永远保持映射, "菜单焦点"
         // 一直显示; 且菜单窗口错位到左上角覆盖输入框区域, 点击被菜单
         // 吞掉 → 软键盘不弹。失焦 → bridge → GDK 合成 focus-out 关菜单。
@@ -223,9 +241,11 @@ export default class EntryAbility extends UIAbility {
         // 两种都需关菜单。枚举: SHOWN/ACTIVE/INACTIVE/HIDDEN/RESUMED/PAUSED)
         windowStage.on('windowStageEvent', (event: window.WindowStageEventType) => {
           this.logger.info(`windowStageEvent → ${event}`);
+          // BUG-158-33 (症状1): 窗口失焦/隐藏时主动关闭所有 Gecko popup,
           // 否则菜单 (TEMP toplevel) 永远保持映射 — "菜单焦点" 一直显示在
           // 屏幕上, 且其 (0,0) 区域的 hit-test 会吞掉落在该处的点击 (症状2)。
           // 获焦 (ACTIVE) 无需处理: 软键盘由 Gecko 焦点钩子驱动, 失焦后
+          // 会话失效由 show 失败自动 re-attach 重试兜底 (BUG-158-33 修复)。
           if (event === window.WindowStageEventType.INACTIVE ||
               event === window.WindowStageEventType.HIDDEN) {
             try {

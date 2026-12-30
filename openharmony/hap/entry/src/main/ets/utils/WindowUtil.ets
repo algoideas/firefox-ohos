@@ -1,3 +1,10 @@
+/*
+ * 多 Surface 阶段 2：按 native 请求创建 OHOS 子窗口。
+ * gecko 侧在创建第二个浏览器 toplevel 时通过 file-picker 事件通道发
+ * {"event":"newwindow"}（见 nsWindow.cpp / FFXBridgeGlue.cpp）；本模块
+ * 用 WindowStage.createSubWindow 建立带 XComponent 的子窗口，surface
+ * 由 native XComponent 回调交给 GDK 绑定到该 toplevel。
+ */
 import window from '@ohos.window';
 import display from '@ohos.display';
 import Logger from './Logger';
@@ -24,7 +31,9 @@ class WindowUtil {
   private pending: window.Window[] = [];
   private surfaceWindows: Map<string, window.Window> =
     new Map<string, window.Window>();
+  /* 阶段 11: 全屏前的窗口矩形（退出全屏还原）。 */
   private fullscreenRects: Map<string, WinRect> = new Map<string, WinRect>();
+  /* 阶段 15: 被最小化（隐藏）的子窗口；应用重新激活时 showWindow 还原。 */
   private minimizedIds: Set<string> = new Set<string>();
   private stageActive: boolean = true;
   private suppressRestoreUntil: number = 0;
@@ -33,10 +42,40 @@ class WindowUtil {
   private mainMinimizeRect: WinRect | null = null;
   private static readonly FULLSCREEN_EVENT_ID: number = 1002;
   private static readonly TOGGLEMAX_EVENT_ID: number = 1004;
+  private static readonly MINIMIZED_EVENT_ID: number = 1006;
+
+  /* 通知主窗口刷新“恢复最小化窗口”入口（仅统计子窗口；主窗口最小化时
+   * 主页面不可见，无需入口）。 */
+  private emitMinimizedState(): void {
+    let count = 0;
+    this.minimizedIds.forEach((id: string) => {
+      if (id !== 'main' && this.surfaceWindows.has(id)) {
+        count++;
+      }
+    });
+    const ev: emitter.InnerEvent = { eventId: WindowUtil.MINIMIZED_EVENT_ID };
+    const data: emitter.EventData = { data: { count: count } };
+    emitter.emit(ev, data);
+  }
+
+  getMinimizedSubCount(): number {
+    let count = 0;
+    this.minimizedIds.forEach((id: string) => {
+      if (id !== 'main' && this.surfaceWindows.has(id)) {
+        count++;
+      }
+    });
+    return count;
+  }
 
   setStage(stage: window.WindowStage): void {
     this.stage = stage;
     this.logger.info('window stage ready');
+    /* 阶段 15: 子窗口 minimize 在 OHOS 上是隐藏（hide），无法从 dock
+     * 恢复。注意 minimize 自身会让焦点回到主窗口（INACTIVE→ACTIVE），
+     * 不能把这个抖动当成“用户回来了”：仅当应用先离开（INACTIVE/
+     * HIDDEN）再重新激活（SHOWN/ACTIVE）才还原；minimize 后 1.5s 内
+     * 的事件一律忽略。 */
     stage.on('windowStageEvent', (state: window.WindowStageEventType) => {
       if (state === window.WindowStageEventType.INACTIVE ||
           state === window.WindowStageEventType.HIDDEN) {
@@ -72,6 +111,7 @@ class WindowUtil {
     win.minimize().then(() => {
       this.minimizedIds.add(id);
       this.logger.info(`subwindow minimized: ${id}`);
+      this.emitMinimizedState();
     }).catch((e: Error) => {
       this.logger.error(`minimize failed: ${e.message}`);
     });
@@ -151,16 +191,19 @@ class WindowUtil {
       const win = this.surfaceWindows.get(id);
       if (!win) {
         this.minimizedIds.delete(id);
+        this.emitMinimizedState();
         return;
       }
       win.showWindow().then(() => {
         this.minimizedIds.delete(id);
         this.logger.info(`subwindow restored: ${id}`);
+        this.emitMinimizedState();
       }).catch((e: Error) => {
         /* 旧 SDK 回退 show() */
         win.show().then(() => {
           this.minimizedIds.delete(id);
           this.logger.info(`subwindow restored via show: ${id}`);
+          this.emitMinimizedState();
         }).catch((e2: Error) => {
           this.logger.error(`restore failed: ${e2.message}`);
         });
@@ -168,6 +211,9 @@ class WindowUtil {
     });
   }
 
+  /* 多 Surface 阶段 14: Alt+F10 最大化/还原。主窗口直接调 Window
+   * maximize/restore；子窗口转给 SubWindow 复用 onSubMaximize（维护
+   * 自己的 saved rect）。 */
   toggleWindowMaximize(id: string): void {
     if (id === 'main') {
       this.toggleMainMaximize();
@@ -228,6 +274,9 @@ class WindowUtil {
     }
   }
 
+  /* 多 Surface 阶段 11: 浏览器全屏 (F11 / View:FullScreen) → OHOS 宿主窗口。
+   * 主窗口: layoutFullScreen + 隐藏系统装饰/状态栏；子窗口: 铺满屏幕并让
+   * SubWindow 隐藏自绘标题栏（Gecko chrome 由 GDK window-state 事件隐藏）。 */
   setWindowFullscreen(id: string, full: boolean): void {
     if (id === 'main') {
       this.setMainWindowFullscreen(full);
@@ -369,6 +418,7 @@ class WindowUtil {
     }
   }
 
+  /* 多 Surface 阶段 10: 主窗口系统装饰标题同步页面标题。 */
   setMainWindowTitle(title: string): void {
     const stage = this.stage;
     if (!stage || title.length === 0) {
@@ -398,9 +448,23 @@ class WindowUtil {
       this.logger.info(`subwindow created: ${name}`);
       this.pending.push(win);
       win.resize(1280, 800).then(() => {
-        /* 桌面式摆放：级联偏移，避免每个子窗口都盖在 (0,0) 把主窗口
-         * 遮成一条；系统装饰（标题栏/关闭按钮）可用时一并打开。 */
+        /* 桌面式摆放：对齐 HarmonyOS 窗口级联偏移（相对主窗口 40px 起，
+         * 每多一个子窗口再偏移 40px，并钳制在屏幕范围内），避免子窗口
+         * 固定落在 (160,100) 与系统窗口偏移风格不一致。 */
         const cascade = (n - 1) % 5;
+        let baseX = 40;
+        let baseY = 40;
+        try {
+          const mr = stage.getMainWindowSync().getWindowProperties().windowRect;
+          baseX = mr.left;
+          baseY = mr.top;
+        } catch (e) {
+          this.logger.info(`main rect unavailable for cascade: ${(e as Error).message}`);
+        }
+        const s = this.getScreenSize();
+        const step = 40;
+        const px = Math.max(0, Math.min(baseX + step + cascade * step, s.x - 1280));
+        const py = Math.max(0, Math.min(baseY + step + cascade * step, s.y - 800));
         try {
           win.setWindowDecorVisible(true);
         } catch (e) {
@@ -410,8 +474,8 @@ class WindowUtil {
         win.setRaiseByClickEnabled(true).catch((e: Error) => {
           this.logger.info(`setRaiseByClickEnabled skipped: ${e.message}`);
         });
-        win.moveWindowTo(160 + cascade * 40, 100 + cascade * 40).then(() => {
-          this.logger.info(`subwindow moved: ${name}`);
+        win.moveWindowTo(px, py).then(() => {
+          this.logger.info(`subwindow moved: ${name} (${px},${py})`);
         }).catch((e: Error) => {
           this.logger.error(`moveWindowTo failed: ${e.message}`);
         });
@@ -425,6 +489,10 @@ class WindowUtil {
             }).catch((e: Error) => {
               this.logger.info(`raiseToAppTop skipped: ${e.message}`);
             });
+            /* 注：API 18 的 Window.requestFocus 是系统 API，普通应用调用
+             * 报 "Permission verification failed"（真机已验），因此子窗口
+             * 首次合成仍依赖 WM 的输入事件；创建后用户点击一次窗口即可
+             * 恢复黑首帧（PORTING §12.13）。 */
             try {
               const props = win.getWindowProperties();
               this.logger.info(`subwin rect=${JSON.stringify(props.windowRect)} drawable=${JSON.stringify(props.drawableRect)}`);
@@ -490,6 +558,7 @@ class WindowUtil {
     }
   }
 
+  /* 多 Surface 阶段 12: 边缘拖拽缩放（只改尺寸，不移动）。 */
   resizeWindow(surfaceId: string, w: number, h: number): void {
     const win = this.surfaceWindows.get(surfaceId);
     if (!win) {
@@ -542,6 +611,9 @@ class WindowUtil {
     if (this.surfaceWindows.delete(surfaceId)) {
       this.logger.info(`surface released: ${surfaceId}`);
     }
+    if (this.minimizedIds.delete(surfaceId)) {
+      this.emitMinimizedState();
+    }
   }
 
   /* Gecko 关闭次窗口（最后一个标签页关闭 / window.close）→ 销毁对应
@@ -553,6 +625,9 @@ class WindowUtil {
       return;
     }
     this.surfaceWindows.delete(surfaceId);
+    if (this.minimizedIds.delete(surfaceId)) {
+      this.emitMinimizedState();
+    }
     win.destroy().then(() => {
       this.logger.info(`subwindow destroyed: ${surfaceId}`);
     }).catch((e: Error) => {

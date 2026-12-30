@@ -1,3 +1,26 @@
+/*
+ * Firefox native bridge - Gecko embedding via mozilla::Bootstrap API.
+ *
+ * 对接实际功能:
+ *   - OnSurfaceCreated: 通过 XRE_GetBootstrap 获取 mozilla::Bootstrap,
+ *     在子线程调用 Bootstrap->XRE_main 启动 Gecko (含 GTK 主循环 + embedding).
+ *     OpenHarmony 的 native window 由 GDK OHOS backend 接管.
+ *   - loadUrl/goBack/goForward/reload/stop: MVP 阶段 Gecko 启动后,通过
+ *     命令行参数 (-url) 或 nsIWebNavigation 的 glue 路径调用.完整导航
+ *     需 Gecko embedding 完全启动后通过 XRE_main 的 JS context 反射.
+ *   - can_go_back/is_loading/get_current_url/get_title: MVP 阶段读 atomic 状态,
+ *     由 Gecko 启动后的 nsIWebProgressListener glue 回调更新.
+ *
+ * mozilla::Bootstrap 是 Firefox 140 唯一暴露给外部的 embedding API:
+ *   - 纯虚抽象类, using it does not require linking any symbols (Bootstrap.h 注释)
+ *   - libxul.so 导出 XRE_GetBootstrap (Bootstrap::UniquePtr&)
+ *   - 通过 Bootstrap->XRE_main(argc, argv, config) 启动 Gecko
+ *
+ * 关键设计:
+ *   1. Bootstrap->XRE_main 会阻塞直到 Gecko 退出,必须在子线程跑
+ *   2. XRE_main 内部跑 GTK 主循环,GDK OHOS backend 直接渲染到 native window
+ *   3. 导航通过 -url 命令行参数或后续 Gecko JS context 反射
+ */
 
 #include "firefox_bridge.h"
 
@@ -16,6 +39,7 @@
 // libc++ 兼容: OpenHarmony musl/libc++ 下 __c11_atomic_thread_fence 内建未声明,
 // 导致 std::atomic_thread_fence 编译失败.
 // 在 namespace std 内补声明 __c11_atomic_* 系列,转发到 GCC __atomic_* 路径.
+// BUG-158-21: C++20 起 std::memory_order 是 scoped enum (P0439)，不能隐式转
 // int——stdatomic.h 的 atomic_thread_fence 宏展开后直传 memory_order（不带
 // 转换），而 libc++ <atomic> 内部路径传底层 int。两个重载都收。
 namespace std {
@@ -24,7 +48,7 @@ namespace std {
   inline void __c11_atomic_signal_fence(int m) { __atomic_signal_fence(m); }
   inline void __c11_atomic_signal_fence(memory_order m) { __atomic_signal_fence(static_cast<int>(m)); }
 }
-// mozilla::Bootstrap - Gecko 唯一暴露给外部的 embedding API 头文件
+// mozilla::Bootstrap - Firefox 140 唯一暴露给外部的 embedding API 头文件
 // 该头文件设计为 PUBLIC, 不要求 MOZILLA_INTERNAL_API, 不要求链接 libxul 静态符号
 #include "mozilla/Bootstrap.h"
 #include "nscore.h"
@@ -34,7 +58,9 @@ namespace std {
 
 #include <dirent.h>
 #include <sys/stat.h>
+#include <libgen.h>
 
+// FIX-20 (语义对齐合入自 gtk3-ohos): 冷启动纯 CPU 占位帧所需的
 // OHNativeWindow / dma-buf 头。本模块已链接 ${native_window_lib}。
 #include <errno.h>
 #include <poll.h>
@@ -85,6 +111,7 @@ typedef enum {
 typedef void (*gdk_ohos_set_native_window_fn)(GdkOHOSDisplay *display, void *native_window);
 // 签名必须与 gdkohos.h:gdk_ohos_display_inject_touch 完全一致 (含 time_ms),
 // 否则栈错位 → 触摸事件无法注入 → 控件无响应。
+/* 多 Surface 阶段 3: 按源 XComponent 的 OHNativeWindow 定向注入触摸 */
 typedef void (*gdk_ohos_inject_touch_target_fn)(GdkOHOSDisplay *display,
                                                 void *native_window,
                                                 GdkOHOSTouchType type,
@@ -115,22 +142,28 @@ typedef void (*gdk_ohos_inject_mouse_target_fn)(GdkOHOSDisplay *display,
 typedef void (*gdk_ohos_inject_key_fn)(GdkOHOSDisplay *display, unsigned int keyval,
                                         unsigned short hardware_keycode, int press,
                                         unsigned int state, unsigned int time_ms);
+/* 多 Surface 阶段 4b: 按目标 OHNativeWindow 定向注入键事件 */
 typedef void (*gdk_ohos_inject_key_target_fn)(GdkOHOSDisplay *display,
                                               void *native_window,
                                               unsigned int keyval,
                                               unsigned short hardware_keycode,
                                               int press, unsigned int state,
                                               unsigned int time_ms);
+// BUG-158-33: 窗口失焦时关闭所有打开的 popup (菜单), 签名与
 // gdkohos.h:gdk_ohos_display_dismiss_popups 一致。
 typedef void (*gdk_ohos_dismiss_popups_fn)(GdkOHOSDisplay *display);
 }
 
+// BUG-158-33: IME 执行器前向声明 — 必须在全局作用域且先于所有匿名命名
 // 空间 (定义在文件下方 IME 区, 外部链接): 命名空间内的引用若解析到匿名
 // 命名空间符号会链接失败 (2026-10-27 真机构建复现)。
 void ime_task_cb(void *data);
 
+// 多 Surface 阶段 4d: GDK 在次窗口 toplevel 销毁时回调（定义见子 surface 映射）
 static void OnSubWindowClosedByGecko(void *native_window, void *user_data);
+// 多 Surface 阶段 9: 每个窗口标题变化 → ArkTS 标题栏
 static void OnWindowTitleChanged(void *widget, const char *title);
+// 多 Surface 阶段 11: 浏览器全屏状态变化 → OHOS 宿主窗口
 static void OnWindowFullscreenChanged(void *widget, int fullscreen);
 
 namespace {
@@ -146,29 +179,37 @@ gdk_ohos_inject_mouse_target_fn g_gdk_inject_mouse_target = nullptr;
 gdk_ohos_inject_key_fn        g_gdk_inject_key = nullptr;
 gdk_ohos_inject_key_target_fn g_gdk_inject_key_target = nullptr;
 gdk_ohos_dismiss_popups_fn    g_gdk_dismiss_popups = nullptr;
+// BUG-158-33: IME 操作必须全部跑在 GTK 主循环线程 — 见 gdkohos.h
 // gdk_ohos_display_post_ime_task 的注释 (UI 线程 Detach/Attach 与 IME 系统
 // 回调线程竞争 → 堆损坏 → 事件队列 SIGSEGV)。
 typedef void (*gdk_ohos_set_ime_task_cb_fn)(void *display, void (*cb)(void *));
 typedef void (*gdk_ohos_post_ime_task_fn)(void *display, int visible);
 gdk_ohos_set_ime_task_cb_fn   g_gdk_set_ime_task_cb = nullptr;
 gdk_ohos_post_ime_task_fn     g_gdk_post_ime_task = nullptr;
+// BUG-158-48 diagnostics: pull the backend's touch trace into hilog
 // (the backend's g_warning never reaches hilog on-device).
 typedef void (*gdk_ohos_touch_trace_fn)(char *buf, int buflen);
 gdk_ohos_touch_trace_fn g_gdk_touch_trace = nullptr;
+// BUG-158-47 diagnostics: same channel for the key routing trace.
 typedef void (*gdk_ohos_key_trace_fn)(char *buf, int buflen);
 gdk_ohos_key_trace_fn g_gdk_key_trace = nullptr;
+// BUG-158-34: re-bind the native window on surface (re)creation + clear the
 // pending event queue on surface destruction (window-session rebuild
 // robustness — mechanism in gdkohos.h / gdkdisplay-ohos.c).
 typedef void (*gdk_ohos_set_native_window_async_fn)(void *display,
                                                     void *native_window);
+/* 多 Surface 阶段 2：把 ArkTS 子窗口 surface 绑定到等待中的 Gecko toplevel */
 typedef int (*gdk_ohos_bind_toplevel_surface_fn)(void *display,
                                                  void *native_window, int w,
                                                  int h);
+/* 多 Surface 阶段 3：子窗口 surface 尺寸变化 (OSK/窗口 resize) */
 typedef int (*gdk_ohos_resize_toplevel_surface_fn)(void *display,
                                                    void *native_window, int w,
                                                    int h);
+/* 多 Surface 阶段 6: ArkTS 标题栏关闭按钮 → 关闭对应 Gecko toplevel */
 typedef int (*gdk_ohos_close_toplevel_for_nw_fn)(void *display,
                                                  void *native_window);
+/* 多 Surface 阶段 11: F11 全屏切换（bridge 拦截 → GDK idle → libxul glue） */
 typedef int (*gdk_ohos_toggle_fullscreen_for_nw_fn)(void *display,
                                                    void *native_window);
 typedef int (*gdk_ohos_is_fullscreen_for_nw_fn)(void *display,
@@ -181,13 +222,16 @@ typedef int (*gdk_ohos_zoom_reset_for_nw_fn)(void *display,
 typedef int (*gdk_ohos_do_command_for_nw_fn)(void *display,
                                            void *native_window,
                                            const char *command);
+/* 阶段 22: Chrome 缩放 keyval（equal/minus/0）。 */
 #define GDK_KEY_equal   0x003d
 #define GDK_KEY_minus   0x002d
 #define GDK_KEY_0      0x0030
+/* 多 Surface 阶段 9: GtkWidget → OHNativeWindow（标题同步） */
 typedef void *(*gdk_ohos_nw_for_widget_fn)(void *display, void *widget);
 typedef void (*ffx_set_title_cb_fn)(void (*cb)(void *widget, const char *title));
 typedef void (*ffx_set_fullscreen_cb_fn)(void (*cb)(void *widget,
                                                     int fullscreen));
+/* 多 Surface 阶段 4d: Gecko 关闭次窗口时 GDK 回调 bridge */
 typedef void (*gdk_ohos_set_subwindow_closed_cb_fn)(
     void *display, void (*cb)(void *native_window, void *user_data),
     void *user_data);
@@ -228,17 +272,30 @@ char g_title[1024] = {0};
 // ---- 启动 URL (ArkTS 在 XComponent 创建前通过 setStartupUrl 注入) ----
 // 默认 about:home (本地页面, 不依赖网络); 若 App 设置了则用设置值 (-url 打开)。
 char g_startup_url[2048] = {0};
+// 用户/ArkTS 主动导航后置位: 启动页重试线程必须停止, 否则会不断 LoadURI
+// 启动页把用户导航 (如 about:preferences) 取消掉 (离线时启动页永远加载不完,
+// 重试会持续 45 次 ≈ 67s, 表现为设置页/历史页打开极慢或空白)。
+atomic_bool g_user_navigated = false;
+
+// ---- 手机形态 UI (ArkTS 在 XComponent 创建前通过 setPhoneMode 注入) ----
+atomic_bool g_phone_mode = false;
+atomic_int g_phone_dpr_milli = 1000;  // DPR * 1000, 避免浮点原子操作
 
 // ---- libxul 运行时导航 glue (dlsym 自 libxul.so) ----
 // FirefoxOHOSLoadURI 真正导航; FirefoxOHOSGetNavState 读取实时导航状态。
 typedef void (*ffx_load_uri_fn)(const char*);
+typedef void (*ffx_open_new_tab_fn)(const char*);
 typedef void (*ffx_get_nav_state_fn)(bool*, bool*, bool*, char*, size_t);
 typedef void (*ffx_init_nav_fn)(void);
 typedef void (*ffx_nav_action_fn)(void);
 typedef void (*ffx_get_title_fn)(char*, size_t);
+typedef void (*ffx_get_phone_ui_state_fn)(int*, bool*, int*);
+typedef void (*ffx_set_zoom_fn)(float);
+typedef void (*ffx_run_chrome_command_fn)(const char*);
 
 // (ffx_startup_loader_thread 的全局前向声明见第 67 行下方, 与定义处同作用域)
 ffx_load_uri_fn g_firefox_load_uri = nullptr;
+ffx_open_new_tab_fn g_firefox_open_new_tab = nullptr;
 ffx_get_nav_state_fn g_firefox_get_nav_state = nullptr;
 ffx_init_nav_fn g_firefox_init_nav = nullptr;
 ffx_nav_action_fn g_firefox_go_back = nullptr;
@@ -246,11 +303,15 @@ ffx_nav_action_fn g_firefox_go_forward = nullptr;
 ffx_nav_action_fn g_firefox_reload = nullptr;
 ffx_nav_action_fn g_firefox_stop = nullptr;
 ffx_get_title_fn g_firefox_get_title = nullptr;
+ffx_get_phone_ui_state_fn g_firefox_get_phone_ui_state = nullptr;
+ffx_set_zoom_fn g_firefox_set_zoom = nullptr;
+ffx_run_chrome_command_fn g_firefox_run_chrome_command = nullptr;
 
 // 前向声明: 定义在文件后部(RefreshNavState 之后), 此处先于 GeckoMainThread
 // 的 std::thread(StartupPageLoader) 使用。EnsureStartupPageLoaded 的签名见上方
 // 第 67 行的统一前向声明(用普通 C 类型, 与 GSourceFunc ABI 兼容)。
 
+// BUG-158-47 (2026-11-13): stderr 日志 → hilog 转发。
 // Gecko 的 stderr/stdout 落在 app 沙箱文件 (freopen 可靠); 该文件在本机可
 // 由 `hdc shell tail` 直接读取, 但自动化测试通常只抓 hilog, 故此处起一个
 // 后台线程 tail 文件, 把关键诊断行经 hilog 转发 (前缀 [ffxlog]).
@@ -270,9 +331,11 @@ static bool ffxlog_line_interesting(const char* line) {
   return false;
 }
 
+// BUG-158-52: 首次运行播种默认 UI 语言 zh-CN。
 // 仅当 prefs.js 中没有 intl.locale.ohos_default_applied 标记时执行一次：
 // 过滤旧的 intl.locale.requested 行，追加 zh-CN + 标记后原子重写。
 // 之后用户在 about:config 选 en-US 会写入 prefs.js 并跨重启保留
+// （BUG-158-49 已确保 prefs.js 不被覆盖），不会被本函数再次改写。
 static void ffx_seed_default_locale(const char* aProfileDir) {
   char path[PATH_MAX];
   char tmp[PATH_MAX];
@@ -323,7 +386,11 @@ static void ffx_seed_default_locale(const char* aProfileDir) {
 static void* ffx_stderr_relay_thread(void* arg) {
   const char* path = (const char*)arg;
   FILE* f = fopen(path, "r");
-  if (!f) return nullptr;
+  // 全新安装/缓存目录重建时日志文件可能尚未创建: 重试等待, 否则转发线程直接退出。
+  while (!f) {
+    usleep(200000);
+    f = fopen(path, "r");
+  }
   long last = 0;
   char buf[2048];
   for (;;) {
@@ -363,6 +430,7 @@ static void* ffx_stderr_relay_thread(void* arg) {
 mozilla::Bootstrap::UniquePtr g_bootstrap = nullptr;
 void *g_libxul_handle = nullptr;
 
+// ---- FilePicker (BUG-158-28) ----
 // Gecko nsFilePicker ⇄ ArkTS DocumentViewPicker。发射器安装点在 libxul
 // dlsym 批处理处 (engine ready 时); 本侧负责 napi 线程安全投递与 resolve 回传。
 #include "node_api.h"
@@ -426,7 +494,8 @@ static void InitGeckoArgs() {
   // 迭代堆上字符串数组时野指针 0x00xx0000000000). 改为在 ~/.mozilla/firefox/
   // 写 profiles.ini 指向我们创建的 profile 目录, 这是 Firefox 选取 profile 的
   // 标准机制, 不会触发 -profile 那条崩溃路径.
-  // 导航 glue (Gecko 未暴露 nsIWebNavigation 反射). 默认 about:home。
+  // -url <startupUrl>: MVP 阶段通过命令行参数在启动时打开主页, 避免运行时
+  // 导航 glue (Firefox 140 未暴露 nsIWebNavigation 反射). 默认 about:home。
   const char *startup_url = g_startup_url[0] ? g_startup_url : "about:home";
 
   g_gecko_argc = 5;
@@ -458,6 +527,8 @@ struct FfxStaticXREAppData : public mozilla::StaticXREAppData {
   FfxStaticXREAppData() {
     name = "firefox";
     // 必须与 GRE 的 platform.ini Milestone 一致, 否则 XRE_main 立即返回 1:
+    // "Platform version '146.0' is not compatible with minVersion/maxVersion"
+    // (真机已复现 —— appData 残留参考工程 140.13.0 导致版本检查失败早退)
     version = "158.0";
     buildID = "20261014032705";
     vendor = "Mozilla";
@@ -536,6 +607,10 @@ static void ffx_event_logger(void *event, void *data) {
     if (t != 1) {  // MOTION 刷屏, 跳过
       void *win = *(void **)((char *)event + 8); // GdkEventAny: type@0, window@8
       void *w = ffx_gtk_get_event_widget ? ffx_gtk_get_event_widget(event) : nullptr;
+      /* 阶段 14 修复: 关窗（Ctrl+W 最后一个标签）时 GTK 会派发
+       * focus-out/unmap 等事件，其 window 的 user_data 可能已随 widget
+       * 释放；对这些非输入事件再调 gtk_widget_get_name 会 SIGSEGV。
+       * 仅输入事件（motion/button/key/crossing/touch）保证 widget 存活。 */
       const int input_evt = (t == 3 || t == 4 || t == 7 || t == 8 ||
                              t == 9 || t == 10 || t == 11 || t >= 18);
       const char *wname = (w && ffx_gtk_widget_get_name && input_evt)
@@ -586,11 +661,13 @@ bool InitGTKBeforeXUL() {
   // 若此日志有事件而 nsWindow 无, 则死在 widget 路由 (user_data/信号链);
   // 若此日志也无事件, 则死在 GDK 队列内部 (grab ownership / queue unlink)。
   setenv("GTK_DEBUG", "events", 1);
+  // BUG-146-19: 旧"强制软件渲染"时代遗留的 MOZ_WEBRENDER=0 已移除 —
   // 它直接强制 SWGL 软件合成器, 压过 prefs 的硬件 WR 配置 (真机日志
   // 实证 RenderCompositorSWGL 被选)。GSK_RENDERER=cairo 保留 (GSK 仅
   // 影响 GTK client-side decorations, 不进入 Gecko 渲染路径).
   setenv("GSK_RENDERER", "cairo", 1);
   setenv("NO_AT_BRIDGE", "1", 1);
+  // FIX-19 (语义对齐合入自 gtk3-ohos): 显式要求启用 GPU 呈现层硬件加速，
   // 避免环境残留的 FFX_GPU_PRESENT=0 把 GLES present 静默降级到 CPU 路径。
   setenv("FFX_GPU_PRESENT", "1", 1);
   OH_LOG_INFO_JS("环境: GDK_BACKEND=ohos FFX_GPU_PRESENT=1(GPU 呈现要求启用) "
@@ -767,6 +844,7 @@ bool InitGTKBeforeXUL() {
         g_gdk_set_native_window((GdkOHOSDisplay *)display, g_native_window);
         g_ohos_display = (GdkOHOSDisplay *)display;
         OH_LOG_INFO_JS("OHNativeWindow 已注入 GDK display: window=%{public}p", g_native_window);
+        // BUG-158-33: 注册 IME 执行器 — 所有 IME 会话操作经 post_ime_task
         // 投递到 GTK 主循环线程执行 (本初始化函数就在该线程上运行)。
         if (g_gdk_set_subwindow_closed_cb) {
           g_gdk_set_subwindow_closed_cb(g_ohos_display,
@@ -1312,6 +1390,7 @@ void *GeckoMainThread(void *arg) {
   // cache2/ (HTTP 磁盘缓存)、startup cache、places/cookies/站点权限等随 profile
   // 保留, 二次及以后启动的页面加载显著变快。user.js 由本函数每次启动重写
   // (移植强制项, 见下方); prefs.js 交由 Gecko 维护, 用户 about:config 修改
+  // 因此可以跨重启持久 (BUG-158-49)。
   // cache 根放 NO_PROFILE_PERSIST 标记文件可回退旧"每次启动全新目录"行为
   // (与 FORCE_SWGL 同款开关, 用于真机回归对比 / 排障)。
   char profile_dir[PATH_MAX];
@@ -1371,6 +1450,7 @@ void *GeckoMainThread(void *arg) {
                    ini_path, inst_hash, profile_dir + strlen(ff_root) + 1);
   }
 
+  // BUG-158-49: 移植强制 prefs 写入 user.js, 不再全量重写 prefs.js。
   // Gecko 在每次启动时读取 user.js 并把其中的值应用到 user 分支, 且从不
   // 写回 user.js; prefs.js 则完全由 Gecko 维护。此前用 fopen("w") 重写
   // prefs.js, 每次启动都会抹掉用户 about:config 修改 (warnOnClose 等重启
@@ -1387,6 +1467,7 @@ void *GeckoMainThread(void *arg) {
     fprintf(prefs, "user_pref(\"dom.ipc.processCount\", 0);\n");
     fprintf(prefs, "user_pref(\"layers.gpu-process.enabled\", false);\n");
     fprintf(prefs, "user_pref(\"layers.gpu-process.max_restarts\", 0);\n");
+    // BUG-146-19 (纯 GPU 阶段 1): 切换到硬件 WebRender (EGL/GLES, 设备 Mali-G610).
     // 原"强制软件"是 GL 不可用时期修黑屏的配套; 现 gfx 层启用 EGL provider
     // (ohos-gfx-egl.patch), compositor surface = 应用 XComponent (OHNativeWindow),
     // RenderCompositorEGL 逐帧 eglSwapBuffers 直提. 若 EGL 在真机初始化失败,
@@ -1396,6 +1477,7 @@ void *GeckoMainThread(void *arg) {
     fprintf(prefs, "user_pref(\"gfx.webrender.all\", true);\n");
     fprintf(prefs, "user_pref(\"gfx.webrender.enabled\", true);\n");
     fprintf(prefs, "user_pref(\"gfx.egl.prefer-gles\", true);\n");
+    // BUG-146-19 回归开关: 在 <cache>/FORCE_SWGL 放一个标记文件即可强制
     // 软件 WebRender (SWGL + GDK CPU blit 呈现), 用于验证 GL 初始化失败时
     // 的自动回退路径不回归 (双保险的人工触发入口)。
     {
@@ -1407,10 +1489,11 @@ void *GeckoMainThread(void *arg) {
         fprintf(prefs, "user_pref(\"gfx.webrender.compositor\", false);\n");
       }
     }
-    // 关闭 socket 进程 (默认开启, OHOS 无法 exec 子进程 -> status 127).
+    // 关闭 socket 进程 (FF140 默认开启, OHOS 无法 exec 子进程 -> status 127).
     fprintf(prefs, "user_pref(\"network.process.enabled\", false);\n");
-    // 禁用自动翻译弹窗: 每次加载外文页面都弹出, 干扰触屏交互验证。
+    // 禁用 FF140 自动翻译弹窗: 每次加载外文页面都弹出, 干扰触屏交互验证。
     fprintf(prefs, "user_pref(\"browser.translations.automaticallyPopup\", false);\n");
+    // BUG-158-51: 下载必须落系统目录。OHOS 应用沙箱的挂载命名空间里没有
     // /storage/media (实测 /proc/<pid>/root/storage/media 不存在), 系统
     // 目录只能经 picker URI 授权写入。关闭“直接使用下载目录”后, Gecko
     // 走 nsIFilePicker(modeSave) → ArkTS DocumentViewPicker
@@ -1421,6 +1504,7 @@ void *GeckoMainThread(void *arg) {
     // 强制扩展在父进程内运行.
     fprintf(prefs, "user_pref(\"extensions.webextensions.remote\", false);\n");
     fprintf(prefs, "user_pref(\"dom.ipc.processCount.web\", 0);\n");
+    // BUG-146-19: 启用 WebRender compositor (EGL 路径: RenderCompositorEGL
     // 对 XComponent 的 EGL surface 逐帧 eglSwapBuffers 直提).
     // WebGL 在 v1 仍保持关闭 (独立代码路径, OOP 依赖未引入).
     fprintf(prefs, "user_pref(\"gfx.webrender.compositor\", true);\n");
@@ -1429,6 +1513,7 @@ void *GeckoMainThread(void *arg) {
     fprintf(prefs, "user_pref(\"media.rdd-process.max_restarts\", 0);\n");
     fprintf(prefs, "user_pref(\"toolkit.telemetry.enabled\", false);\n");
     fprintf(prefs, "user_pref(\"datareporting.healthreport.uploadEnabled\", false);\n");
+    // BUG-046: 每次启动都弹 "Firefox Privacy Notice" 标签页。根因: 本模板
     // 每次启动全量重写 prefs.js, Gecko 持久化的政策接受状态
     // (dataSubmissionPolicyNotifiedTime/AcceptedVersion) 被抹掉, 下次启动
     // TelemetryReportingPolicy 又视为未通知 → 打开 firstRunURL 隐私页。
@@ -1447,8 +1532,10 @@ void *GeckoMainThread(void *arg) {
     fprintf(prefs, "user_pref(\"browser.shell.checkDefaultBrowser\", false);\n");
     fprintf(prefs, "user_pref(\"browser.rights.3.shown\", true);\n");
     fprintf(prefs, "user_pref(\"browser.startup.page\", 1);\n");  // 1=启动加载 homepage (3=恢复会话, 0=空白页)
+    // BUG-158-52: 默认 UI 语言改为 zh-CN（内置 AMO 签名 zh-CN 语言包）。
     // requested 不写入强制 user.js，否则用户切 en-US 每次启动都会被覆盖；
     // 改为首次运行播种到 prefs.js（ffx_seed_default_locale），之后用户
+    // 在 about:config 的修改随 prefs.js 持久化（BUG-158-49）。
     // matchOS=false 保留：确保 requested 生效，不随系统协商漂移。
     fprintf(prefs, "user_pref(\"intl.locale.matchOS\", false);\n");
     // homepage 初始不写 (about:blank 会与补写行重复), 由 GeckoMainThread
@@ -1476,13 +1563,55 @@ void *GeckoMainThread(void *arg) {
     // -url 命令行参数在本环境会被丢弃 (URILoader 只见 chrome:// 与
     // about:blank)。homepage 在 GeckoMainThread 启动前补写 (见下),
     // 此处不写: g_startup_url 此刻可能尚未由 ArkTS 传入。
+    // BUG-146-19: 这两条原是软件渲染配套 (禁硬件加速), 与上方的硬件 WR
     // 配置矛盾 (prefs.js 后写覆盖先写, 原有效值 = 禁用). 现统一为启用.
     fprintf(prefs, "user_pref(\"gfx.webrender.all\", true);\n");
     fprintf(prefs, "user_pref(\"layers.acceleration.disabled\", false);\n");
+    if (atomic_load(&g_phone_mode)) {
+      float dpr = atomic_load(&g_phone_dpr_milli) / 1000.0f;
+      fprintf(prefs, "user_pref(\"toolkit.legacyUserProfileCustomizations.stylesheets\", true);\n");
+      fprintf(prefs, "user_pref(\"general.useragent.override\", \"Mozilla/5.0 (Android 14; Mobile; rv:158.0) Gecko/158.0 Firefox/158.0\");\n");
+      fprintf(prefs, "user_pref(\"dom.meta-viewport.enabled\", true);\n");
+      fprintf(prefs, "user_pref(\"layout.css.devPixelsPerPx\", \"%.2f\");\n", dpr);
+      fprintf(prefs, "user_pref(\"browser.uidensity\", 2);\n");
+      fprintf(prefs, "user_pref(\"browser.touchmode.auto\", true);\n");
+    } else {
+      fprintf(prefs, "user_pref(\"toolkit.legacyUserProfileCustomizations.stylesheets\", false);\n");
+    }
     fclose(prefs);
-    OH_LOG_INFO_JS("user.js 已创建: %{public}s", prefs_path);
+    OH_LOG_INFO_JS("user.js 已创建: %{public}s (phone=%{public}d)",
+                   prefs_path, atomic_load(&g_phone_mode) ? 1 : 0);
   }
 
+  // 手机形态: 写入 userChrome.css 隐藏桌面 Firefox 自带的标签栏/地址栏/菜单栏,
+  // 由 ArkTS 绘制 Android 风格移动端工具栏; 桌面形态写空文件避免残留隐藏。
+  if (profile_dir[0]) {
+    char chrome_dir[PATH_MAX];
+    snprintf(chrome_dir, sizeof(chrome_dir), "%s/chrome", profile_dir);
+    mkdir(chrome_dir, 0755);
+    char css_path[PATH_MAX];
+    snprintf(css_path, sizeof(css_path), "%s/userChrome.css", chrome_dir);
+    FILE *css = fopen(css_path, "w");
+    if (css) {
+      if (atomic_load(&g_phone_mode)) {
+        fprintf(css,
+                "/* OpenHarmony phone mode: hide desktop Firefox chrome */\n"
+                "#navigator-toolbox, #titlebar, #TabsToolbar, #nav-bar, "
+                "#PersonalToolbar, #toolbar-menubar, #browser-bottombox, "
+                "#sidebar-box, #sidebar-splitter, #statuspanel, "
+                "#statuspanel-label { display: none !important; "
+                "visibility: collapse !important; }\n"
+                "#browser { margin: 0 !important; padding: 0 !important; }\n");
+      } else {
+        fprintf(css, "/* OpenHarmony desktop mode: no chrome overrides */\n");
+      }
+      fclose(css);
+      OH_LOG_INFO_JS("userChrome.css 已写: %{public}s (phone=%{public}d)",
+                     css_path, atomic_load(&g_phone_mode) ? 1 : 0);
+    }
+  }
+
+  // BUG-158-52: 默认 UI 语言 zh-CN（一次性播种，可被用户改为 en-US 并持久化）
   if (profile_dir[0]) {
     ffx_seed_default_locale(profile_dir);
   }
@@ -1525,6 +1654,9 @@ void *GeckoMainThread(void *arg) {
       // 运行时导航 glue (libxul 内的 FFXBridgeGlue.cpp)
       g_firefox_load_uri =
           (ffx_load_uri_fn)dlsym(g_libxul_handle, "FirefoxOHOSLoadURI");
+      g_firefox_open_new_tab =
+          (ffx_open_new_tab_fn)dlsym(g_libxul_handle,
+                                     "FirefoxOHOSOpenURIInNewTab");
       g_firefox_get_nav_state =
           (ffx_get_nav_state_fn)dlsym(g_libxul_handle, "FirefoxOHOSGetNavState");
       g_firefox_init_nav =
@@ -1539,6 +1671,14 @@ void *GeckoMainThread(void *arg) {
           (ffx_nav_action_fn)dlsym(g_libxul_handle, "FirefoxOHOSStop");
       g_firefox_get_title =
           (ffx_get_title_fn)dlsym(g_libxul_handle, "FirefoxOHOSGetTitle");
+      g_firefox_get_phone_ui_state = (ffx_get_phone_ui_state_fn)dlsym(
+          g_libxul_handle, "FirefoxOHOSGetPhoneUiState");
+      g_firefox_set_zoom =
+          (ffx_set_zoom_fn)dlsym(g_libxul_handle, "FirefoxOHOSSetZoom");
+      g_firefox_run_chrome_command = (ffx_run_chrome_command_fn)dlsym(
+          g_libxul_handle, "FirefoxOHOSRunChromeCommand");
+      /* 多 Surface 阶段 9: per-window 标题回调（libxul glue, 须在 dlopen
+       * libxul 之后解析；InitGTKBeforeXUL 阶段 libxul 尚未加载）。 */
       g_ffx_set_title_cb = (ffx_set_title_cb_fn)
           dlsym(g_libxul_handle, "FirefoxOHOSSetTitleCallback");
       if (g_ffx_set_title_cb) {
@@ -1546,6 +1686,7 @@ void *GeckoMainThread(void *arg) {
       } else {
         OH_LOG_WARN_JS("FirefoxOHOSSetTitleCallback 未找到 — 标题栏保持默认");
       }
+      /* 多 Surface 阶段 11: 浏览器全屏回调（libxul glue）。 */
       g_ffx_set_fullscreen_cb = (ffx_set_fullscreen_cb_fn)
           dlsym(g_libxul_handle, "FirefoxOHOSSetFullscreenCallback");
       if (g_ffx_set_fullscreen_cb) {
@@ -1553,6 +1694,7 @@ void *GeckoMainThread(void *arg) {
       } else {
         OH_LOG_WARN_JS("FirefoxOHOSSetFullscreenCallback 未找到 — F11 不改变窗口");
       }
+      // BUG-158-28: FilePicker 发射器注入 (TSF 由 setFilePickerHandler 建立)
       {
         typedef void (*ffx_fp_set_emitter_fn)(void (*)(const char *));
         void *fpSym =
@@ -1568,9 +1710,17 @@ void *GeckoMainThread(void *arg) {
       }
     }
     if (libs_dir[0] == '\0') {
-      // 兜底: 沿用之前的猜测路径
+      // 兜底: 沿用之前的猜测路径（按目标架构区分 ABI 目录）
+#if defined(__aarch64__)
       snprintf(libs_dir, sizeof(libs_dir),
                "/data/storage/el1/bundle/libs/arm64-v8a");
+#elif defined(__x86_64__)
+      snprintf(libs_dir, sizeof(libs_dir),
+               "/data/storage/el1/bundle/libs/x86_64");
+#else
+      snprintf(libs_dir, sizeof(libs_dir),
+               "/data/storage/el1/bundle/libs/arm64-v8a");
+#endif
     }
     OH_LOG_INFO_JS("GRE 符号链接源目录: %{public}s", libs_dir);
 
@@ -1619,10 +1769,12 @@ void *GeckoMainThread(void *arg) {
   setenv("MOZ_GPU_PROCESS_DISABLE", "1", 1);
   setenv("MOZ_RDD_PROCESS_DISABLE", "1", 1);
   setenv("MOZ_UTILITY_PROCESS_DISABLE", "1", 1);
+  // BUG-146-19: 旧"强制软件渲染"时代遗留的 MOZ_ACCELERATED=0 /
   // MOZ_WEBRENDER=1 已移除 — 前者直接压掉硬件加速 (与 prefs 的
   // layers.acceleration.disabled=false 冲突, env 优先), 后者冗余。
   // 硬件 WR (EGL/GLES) 现由 gfx 补丁 + prefs 正常路径启用。
   // 重定向 Gecko stderr 到文件 (Gecko 的错误信息走 stderr)
+  // BUG-158-47 (2026-11-13): 日志抓取通道 —
   //   1) app 私有沙箱 (hmdfs 每应用卷): freopen 可靠; 本机 `hdc shell cat`
   //      可直接读取该文件 (实测), hdc file recv 不可用;
   //   2) /data/local/tmp: 权限框架拦截 app 写入 (目录 777 也无效,
@@ -1641,6 +1793,7 @@ void *GeckoMainThread(void *arg) {
   freopen(stderr_path, "a", stdout);
   setbuf(stdout, NULL);
 
+  // stderr 日志 → hilog 转发线程 (BUG-158-47): 实现见 ffx_stderr_relay_thread
   // (文件前部, pthread 模式, 与 ffx_startup_loader_thread 等一致)。
   pthread_t ffxlog_tid;
   if (pthread_create(&ffxlog_tid, nullptr, ffx_stderr_relay_thread,
@@ -1677,6 +1830,7 @@ void *GeckoMainThread(void *arg) {
       }
       closedir(pdir);
       if (newest[0]) {
+        // BUG-158-49: user.js 同时承载移植强制 prefs (见 profile 初始化)。
         // 这里不能 fopen("w") 整体覆盖, 否则强制项 (子进程关闭/渲染/隐私
         // 通知旁路) 每次启动都会丢; 改为过滤旧 startup.page/homepage 行
         // 后合并重写, 其余行原样保留。
@@ -1686,6 +1840,10 @@ void *GeckoMainThread(void *arg) {
         char tmp[PATH_MAX];
         snprintf(userjs, sizeof(userjs), "%s/user.js", newest);
         snprintf(tmp, sizeof(tmp), "%s.tmp", userjs);
+        /* 阶段 19: 尊重用户在 about:config / 设置里改过的启动项。
+         * prefs.js 只包含用户修改过的 pref；若其中已有
+         * browser.startup.page/homepage，就不再写默认值（user.js 优先
+         * 级高于 prefs.js，继续写会把用户选择覆盖回默认）。 */
         char prefs_path[PATH_MAX];
         snprintf(prefs_path, sizeof(prefs_path), "%s/prefs.js", newest);
         bool prefs_has_page = false;
@@ -1808,8 +1966,10 @@ void *GeckoMainThread(void *arg) {
   return nullptr;
 }
 
+// BUG-038: 软键盘自动弹出钩子 (Gecko nsWindow::SetInputContext 触发)。
 // enabled= 可编辑框聚焦 (地址栏/文本框) → 懒 attach + ShowKeyboard;
 // disabled= 失焦 → Hide + Detach。复用 set_ime_visible 全套逻辑。
+// BUG-158-33: set_ime_visible 内部经 post_ime_task 保证只在 GTK 主循环
 // 线程执行 IME 操作 — 钩子本身就在该线程 (内联执行), 失焦后会话失效
 // 的情况由 show 失败自动 re-attach 重试兜底, 无需 UI 线程延迟重断言。
 static void BridgeImeFocusHook(bool enabled) {
@@ -1859,6 +2019,7 @@ bool AcquireBootstrap() {
   }
   OH_LOG_INFO_JS("dlopen libxul.so 成功 handle=%{public}p", g_libxul_handle);
 
+  // ---- 1.5 注册软键盘自动弹出钩子 (BUG-038) ----
   // libxul 里 nsWindow::SetInputContext 会在可编辑框焦点切换时调用
   // gdk_ohos_notify_ime_focus (导出的函数指针变量), 这里把回调写入。
   dlerror();
@@ -1898,12 +2059,14 @@ bool AcquireBootstrap() {
   return true;
 }
 
+// 在 Gecko 启动后派发导航 - MVP 用命令行参数
 // (完整版通过 Gecko JS context 反射 nsIWebNavigation)
 void DispatchNavToGecko(const char *url) {
   if (!url) return;
   strncpy(g_current_url, url, sizeof(g_current_url) - 1);
   g_current_url[sizeof(g_current_url) - 1] = '\0';
-  OH_LOG_INFO_JS("DispatchNavToGecko: %{public}s (运行时导航未实现, 仅记录 URL)", url);
+  OH_LOG_INFO_JS("DispatchNavToGecko: %{public}s (MVP: 运行时导航未实现, 仅记录 URL)", url);
+  // MVP: 运行时导航 (地址栏提交/Home/回退) 尚未实现, 不应谎报 loading 状态,
   // 否则 App 状态栏会一直显示 "Loading…"。启动页由 -url 命令行参数负责加载。
   atomic_store(&g_loading, false);
   // TODO(完整版): Gecko 启动后通过 nsIJSRuntimeService 反射
@@ -2111,6 +2274,7 @@ void firefox_bridge_set_gre_path(const char *path) {
 }
 
 // ============================================================
+// FIX-20 冷启动纯 CPU 占位帧 (语义对齐合入自 gtk3-ohos)
 // ============================================================
 // 背景: XComponent SURFACE 不透明, Logo 消失后到 Gecko 首帧 ~3s 期间客户区
 // 纯黑。本树既有 gdk_ohos_early_frame() 走 GPU 路径(依赖 libgdk dlopen +
@@ -2133,8 +2297,12 @@ static inline void ffx_early_clean_dcache(const void *start, const void *end) {
   for (unsigned long p = s; p < (unsigned long)end; p += 64)
     asm volatile("dc cvac, %0" :: "r"(p) : "memory");
   asm volatile("dsb sy" ::: "memory");
+#elif defined(__x86_64__)
+  // x86_64 缓存一致，无需显式 flush
+  (void)start;
+  (void)end;
 #else
-  __builtin___clear_cache((void *)start, (void *)end);
+  __builtin___clear_cache((char *)start, (char *)end);
 #endif
 }
 
@@ -2281,16 +2449,19 @@ void firefox_bridge_on_surface_created(OH_NativeXComponent *component,
 
   atomic_store(&g_ready, true);
 
+  // FIX-20: 纯 CPU 冷启动占位帧 —— 必须在把 window 交给 GDK / GPU early
   // frame 之前同步刷一帧浅灰, 覆盖 surface 就绪到 Gecko 首帧的黑屏窗口。
   // 不依赖 EGL/libgdk, 与后续 GPU early frame (同为浅灰) 串行无冲突。
   firefox_bridge_early_frame(window, (int)g_initial_w, (int)g_initial_h);
 
+  // BUG-158-34: 把 display 重新绑定到 (重)创建的 native window。幂等: 首次
   // 创建时此处 g_ohos_display 尚为 null (启动期由 Gecko 线程直接调用兜底);
   // 窗口会话重建后, 投递的 idle 会在 GTK 主循环上用新 surface 重放
   // set_native_window (更新 native window/surface 几何/monitor 状态)。
   if (g_gdk_set_native_window_async && g_ohos_display)
     g_gdk_set_native_window_async(g_ohos_display, window);
 
+  // BUG-042 冷启动黑屏优化: Logo 消失后 XRE_main 初始化 (~3s) 期间
   // XComponent 是黑屏。surface 一就绪立即用 GPU 路径 present 一帧浅灰
   // 占位, Gecko 首帧到达后自然覆盖。libgdk 可能尚未被 AcquireGDK 加载,
   // 这里独立 dlopen (同名库返回同一 handle, 与后续加载不冲突)。
@@ -2336,18 +2507,26 @@ void firefox_bridge_on_surface_destroyed(OH_NativeXComponent *component,
   OH_LOG_INFO_JS("on_surface_destroyed");
   atomic_store(&g_ready, false);
   atomic_store(&g_gecko_started, false);
-  atomic_store(&g_ffx_early_frame_nw, 0);   // surface 重建后允许重刷占位帧
+  atomic_store(&g_ffx_early_frame_nw, 0);   // FIX-20: surface 重建后允许重刷占位帧
+  // BUG-158-34: 清掉排在对 dying surface 上的事件 (线程安全 idle) — 否则
   // 会话重建后它们会被派发到已销毁的 window。
   if (g_gdk_clear_events && g_ohos_display)
     g_gdk_clear_events(g_ohos_display);
   g_component = nullptr;
   g_native_window = nullptr;
   // TODO: 销毁 Gecko (g_bootstrap->Dispose() + dlclose)
+  // MVP 阶段保留 Gecko 线程, 由 XRE_main 自然退出
 }
 
+// ---- 多 Surface 阶段 2：子窗口 surface ----
 
+// 多 Surface 阶段 2: ArkTS 子窗口的 XComponent surfaceId → OHNativeWindow，
 // 再交给 GDK 绑定到等待中的 Gecko toplevel。XComponent 的 native 模块
 // (libraryname) 每进程只对一个组件生效，所以子窗口走 surfaceId 路径。
+/* 多 Surface 阶段 4c: 允许多个 ArkTS 子窗口。每个 surfaceId 对应自己的
+ * OHNativeWindow 与触摸 sequence id（主窗口 native touch 用小 id，子窗口
+ * 从 2 开始），点击/尺寸变化都按 surfaceId 查表，避免第二个子窗口复用
+ * 第一个的 native window。 */
 #define FFX_MAX_SUB_SURFACES 8
 typedef struct {
   char id[64];
@@ -2398,6 +2577,8 @@ static void remove_sub_surface(const char *aId) {
   }
 }
 
+/* 多 Surface 阶段 9: nsWindow::SetTitle → widget → nw → surfaceId，
+ * 以 {"event":"title","id":...,"title":...} 发给 ArkTS 更新标题栏。 */
 static void OnWindowTitleChanged(void *aWidget, const char *aTitle) {
   char id[64] = {0};
   char esc[384];
@@ -2419,8 +2600,25 @@ static void OnWindowTitleChanged(void *aWidget, const char *aTitle) {
       break;
     }
   }
+  /* 多 Surface 阶段 10: 主窗口没有 ArkTS 标题栏，但系统装饰的标题同样
+   * 可以跟随页面标题（Windows/Linux 桌面习惯）。主 XComponent 不在
+   * g_sub_surfaces 中，按全局 native window 识别。 */
   if (id[0] == '\0' && nw == g_native_window) {
     strncpy(id, "main", sizeof(id) - 1);
+    /* 手机形态工具栏标题: 直接取窗口标题并去掉 " — Mozilla Firefox" 后缀,
+     * 比 web-progress 的 docshell 标题更新更及时 (about:preferences 等页面
+     * 切换时 docshell 标题可能滞后)。 */
+    if (aTitle && aTitle[0]) {
+      const char *suffix = " — Mozilla Firefox";
+      size_t len = strlen(aTitle);
+      size_t slen = strlen(suffix);
+      if (len > slen && strcmp(aTitle + len - slen, suffix) == 0) {
+        len -= slen;
+      }
+      if (len >= sizeof(g_title)) len = sizeof(g_title) - 1;
+      memcpy(g_title, aTitle, len);
+      g_title[len] = '\0';
+    }
   }
   if (id[0] == '\0') {
     return;
@@ -2444,6 +2642,7 @@ static void OnWindowTitleChanged(void *aWidget, const char *aTitle) {
   bridge_fp_emit(json);
 }
 
+/* 多 Surface 阶段 14: Alt+F10 → ArkTS 切换该窗口最大化/还原。 */
 static void EmitToggleMaximizeForNw(void *nw) {
   char id[64] = {0};
   char json[160];
@@ -2467,6 +2666,7 @@ static void EmitToggleMaximizeForNw(void *nw) {
   bridge_fp_emit(json);
 }
 
+/* 多 Surface 阶段 21: Alt+F9 → ArkTS 最小化目标窗口。 */
 static void EmitMinimizeForNw(void *nw) {
   char id[64] = {0};
   char json[160];
@@ -2491,10 +2691,14 @@ static void EmitMinimizeForNw(void *nw) {
   bridge_fp_emit(json);
 }
 
+/* 多 Surface 阶段 17: Ctrl+Q → ArkTS 退出应用。 */
 static void EmitQuitEvent(void) {
   bridge_fp_emit("{\"event\":\"quit\"}");
 }
 
+/* 多 Surface 阶段 11: nsWindow::MakeFullScreen → widget → nw → surfaceId，
+ * 以 {"event":"fullscreen","id":...,"full":0|1} 通知 ArkTS 调整 OHOS 窗口
+ * （主窗口 layoutFullScreen+装饰/状态栏，子窗口 resize+自绘标题栏）。 */
 static void OnWindowFullscreenChanged(void *aWidget, int aFullscreen) {
   char id[64] = {0};
   char json[160];
@@ -2526,6 +2730,8 @@ static void OnWindowFullscreenChanged(void *aWidget, int aFullscreen) {
   bridge_fp_emit(json);
 }
 
+/* 多 Surface 阶段 6: ArkTS 子窗口标题栏关闭 → 按 surfaceId 找到 nw，
+ * 交给 GDK 走 Gecko 的正常关窗流程。 */
 void firefox_bridge_close_sub_surface(const char *aSurfaceId) {
   if (g_ohos_display == nullptr) {
     return;
@@ -2546,6 +2752,8 @@ void firefox_bridge_close_sub_surface(const char *aSurfaceId) {
   }
 }
 
+/* 多 Surface 阶段 4d: Gecko 关闭次窗口 toplevel → 找到 surfaceId，发
+ * closesub 事件给 ArkTS（FilePickerUtil 事件通道），并清理映射。 */
 static void OnSubWindowClosedByGecko(void *aNativeWindow, void *aUserData) {
   char id[64] = {0};
   (void)aUserData;
@@ -2614,6 +2822,7 @@ void firefox_bridge_on_sub_surface_changed(const char *aId, void *aWindow,
                                            int aW, int aH) {
   OH_LOG_INFO_JS("sub_surface_changed: id=%{public}s %dx%d", aId ? aId : "?",
                  aW, aH);
+  /* 阶段 2 固定子窗口尺寸；尺寸变化由 Gecko 的 move_resize 适配。 */
 }
 
 void firefox_bridge_on_sub_surface_destroyed(const char *aId, void *aWindow) {
@@ -2652,6 +2861,7 @@ static std::atomic<int32_t> g_last_touch_y{0};
 void firefox_bridge_dispatch_touch_event(OH_NativeXComponent *component,
                                          void *window) {
   // 通过 GDK OHOS backend 注入触摸事件 (如果后端已加载)。
+  // BUG-158-34: surface 销毁/重建过渡期拒绝注入 — 排入针对 dying surface
   // 的事件正是后续在主循环里对已销毁 window 派发致崩的来源。
   if (!atomic_load(&g_ready) || !g_gdk_inject_touch || !g_ohos_display) return;
 
@@ -2700,6 +2910,7 @@ void firefox_bridge_dispatch_touch_event(OH_NativeXComponent *component,
                          (double)tp->x, (double)tp->y, time_ms);
     }
 
+    // BUG-158-48: pull the backend's hit-test/routing trace into hilog.
     if (g_gdk_touch_trace) {
       char trace_buf[256] = {0};
       g_gdk_touch_trace(trace_buf, sizeof(trace_buf));
@@ -2710,6 +2921,11 @@ void firefox_bridge_dispatch_touch_event(OH_NativeXComponent *component,
   }
 }
 
+/* 多 Surface 阶段 3/4c: 子窗口 (ArkTS onTouch) 的触摸注入。子 XComponent
+ * 没有 native 回调，坐标是其组件局部坐标（与子窗口 GDK 坐标系一致），
+ * 按 surfaceId 查到自己的 native window 定向注入；不同子窗口使用不同的
+ * sequence id，避免交错序列被当成同一根手指。phase 为 GDK 枚举值
+ * (DOWN=0/MOVE=1/UP=2/CANCEL=3)。 */
 void firefox_bridge_inject_sub_touch(const char *aSurfaceId, int aPhase,
                                      double aX, double aY, uint32_t aTimeMs) {
   if (g_ohos_display == nullptr) {
@@ -2801,6 +3017,9 @@ void firefox_bridge_inject_sub_mouse(const char *aSurfaceId, int aAction,
                             aTimeMs);
 }
 
+/* 多 Surface 阶段 3: 子窗口 surface 尺寸变化 (窗口 resize)。ArkTS
+ * onAreaChange 给出的是组件 px 尺寸，原样交给 GDK 同步 buffer 几何、
+ * 钳制尺寸并触发 CONFIGURE 重新布局。 */
 void firefox_bridge_resize_sub_surface(const char *aSurfaceId, int aW, int aH) {
   if (g_ohos_display == nullptr || aW <= 0 || aH <= 0) {
     return;
@@ -2833,6 +3052,7 @@ void firefox_bridge_unbind_sub_surface(const char *aSurfaceId) {
 void firefox_bridge_dispatch_mouse_event(OH_NativeXComponent *component,
                                          void *window) {
   // 通过 GDK OHOS backend 注入鼠标事件 (XComponent 鼠标回调 → inject_mouse)。
+  // BUG-158-34: surface 销毁/重建过渡期拒绝注入 (同 dispatch_touch_event)。
   if (!atomic_load(&g_ready) || !g_gdk_inject_mouse || !g_ohos_display) return;
 
   OH_NativeXComponent_MouseEvent mouse_event;
@@ -2961,6 +3181,7 @@ struct ImeApi {
   void (*SetDeleteForward)(void* proxy, void (*cb)(void*, int32_t));
   void (*SetSendEnterKey)(void* proxy, void (*cb)(void*, int32_t));
   void (*SetSendKeyboardStatus)(void* proxy, void (*cb)(void*, int32_t));
+  // BUG-037: attach 要求 TextEditorProxy 注册全部回调, 缺任一个 ImsaKit
   // 都报 invalid parameter (rc=12802000)。
   void (*SetMoveCursor)(void* proxy, void (*cb)(void*, int32_t));
   void (*SetHandleSetSelection)(void* proxy, void (*cb)(void*, int32_t, int32_t));
@@ -3062,6 +3283,7 @@ static void ImeOnKeyboardStatus(void* /*proxy*/, int32_t status) {
   OH_LOG_INFO_JS("IME keyboard status=%{public}d", status);
 }
 
+// BUG-037: attach 要求全部回调就位, 这些 MVP 空实现仅满足系统校验。
 static void ImeOnMoveCursor(void* /*proxy*/, int32_t /*direction*/) {}
 static void ImeOnHandleSetSelection(void* /*proxy*/, int32_t /*start*/, int32_t /*end*/) {}
 static void ImeOnHandleExtendAction(void* /*proxy*/, int32_t /*action*/) {}
@@ -3083,6 +3305,7 @@ static int32_t ImeOnFinishTextPreview(void* /*proxy*/) { return 0; }
 
 bool firefox_bridge_set_ime_config(int32_t window_id) {
   g_ime_window_id.store(window_id, std::memory_order_relaxed);
+  // BUG-037 物理键: 常驻 IME 会话会把窗口按键优先路由进 IME 管线 —— 焦点
   // 已确认落在 XComponent (AceFocus onFocus) 而 onKeyEvent 仍收不到。改为
   // 懒 attach: 启动只记录 windowId, 开软键盘才 attach, 关闭即 Detach。
   OH_LOG_INFO_JS("IME: 懒 attach 模式, window_id=%{public}d (启动不 attach)",
@@ -3090,6 +3313,7 @@ bool firefox_bridge_set_ime_config(int32_t window_id) {
   return true;
 }
 
+// BUG-037: attach (含 dlopen/回调注册), 由 set_ime_visible(true) 按需调用。
 static bool ImeEnsureAttached(void) {
   if (g_ime_attached.load(std::memory_order_relaxed) && g_ime_client) {
     return true;
@@ -3110,6 +3334,7 @@ static bool ImeEnsureAttached(void) {
     g_ime_api.SetDeleteForward       = (decltype(g_ime_api.SetDeleteForward))S("OH_TextEditorProxy_SetDeleteForwardFunc");
     g_ime_api.SetSendEnterKey        = (decltype(g_ime_api.SetSendEnterKey))S("OH_TextEditorProxy_SetSendEnterKeyFunc");
     g_ime_api.SetSendKeyboardStatus  = (decltype(g_ime_api.SetSendKeyboardStatus))S("OH_TextEditorProxy_SetSendKeyboardStatusFunc");
+    // BUG-037: attach 前必须注册全部回调, 否则 ImsaKit 报 invalid parameter。
     g_ime_api.SetMoveCursor          = (decltype(g_ime_api.SetMoveCursor))S("OH_TextEditorProxy_SetMoveCursorFunc");
     g_ime_api.SetHandleSetSelection  = (decltype(g_ime_api.SetHandleSetSelection))S("OH_TextEditorProxy_SetHandleSetSelectionFunc");
     g_ime_api.SetHandleExtendAction  = (decltype(g_ime_api.SetHandleExtendAction))S("OH_TextEditorProxy_SetHandleExtendActionFunc");
@@ -3167,6 +3392,7 @@ static bool ImeEnsureAttached(void) {
   return rc == 0;
 }
 
+// BUG-158-33: IME 会话操作必须全部在 GTK 主循环线程执行 (hook 路径本来
 // 就在那里; back 键/napi 路径从 UI 线程来, 经 post_ime_task 投递过去)。
 // 在 UI 线程直接 Detach/Attach 会与 IME 系统回调线程竞争 → 堆损坏 →
 // GDK 事件队列 SIGSEGV (cppcrash 20261027122229961/123757565)。
@@ -3179,6 +3405,7 @@ static void ime_set_visible_impl(bool visible) {
     }
     int32_t rc = g_ime_api.ShowKeyboard(g_ime_client);
     if (rc != 0) {
+      // BUG-158-33 (症状2): 窗口失焦期间系统使 IME 会话失效, 而
       // g_ime_attached 是乐观标志 → 死客户端上 ShowKeyboard 返回
       // rc=12800016, 键盘不弹 (真机 11:59:25.501 实测)。全量重置会话
       // 后重试 — 本函数只跑在 GTK 主循环线程 (见 post_ime_task), 与
@@ -3210,6 +3437,7 @@ static void ime_set_visible_impl(bool visible) {
   }
 }
 
+// BUG-158-33: IME 执行器 — 由 GDK 主循环 idle 回调 (data = &pending 状态)。
 // 外部链接 (匹配文件顶部前向声明), 不能加 static。
 void ime_task_cb(void *data) {
   ime_set_visible_impl(*static_cast<int *>(data) != 0);
@@ -3217,6 +3445,7 @@ void ime_task_cb(void *data) {
 
 static void ime_post_visible(bool visible) {
   if (g_gdk_post_ime_task && g_ohos_display) {
+    // BUG-158-33: 无堆分配 — 待处理状态由 GDK C 侧持有, 主循环 idle 执行。
     // (不能用 new/lambda: Mozilla C++ 分配器符号未链接进 libffxbridge。)
     g_gdk_post_ime_task(g_ohos_display, visible ? 1 : 0);
   } else {
@@ -3344,9 +3573,11 @@ static void ImeHandleBackKey() {
 #define GDK_CONTROL_MASK 0x04
 #define GDK_MOD1_MASK 0x08
 
+// BUG-158-47: 第三列 hw 是 X11 硬件键码 (firefox/widget/NativeKeyToDOMCodeName.inc
 // 的 CODE_MAP_X11 值). 此前 hardware_keycode 被填成 keyval, 导致 Gecko 的
 // ComputeDOMCodeNameIndex 按 X11 表查不到, event.code 变 "Unknown", PanelMultiView
 // 的 switch(event.code) 全部落空, 方向键无法驱动菜单键盘导航. 现填真正的 X11 物理键码.
+// BUG-158-95: 标点/小键盘/功能键的 OHOS KeyCode 必须与 SDK oh_key_code.h 一致
 // (旧表整体错位: 2064 '/' 未映射、2044 '.' 变 '`'、Shift+字母/数字无法输入大写与
 // 符号、PageUp/PageDown 未映射、字母/数字 DOM code 变 IntlRo 等).
 struct KeyCodeSym { int code; unsigned int sym; unsigned short hw; };
@@ -3414,6 +3645,7 @@ static unsigned int KeyCodeToKeyval(int code) {
   return 0;
 }
 
+// BUG-158-47: 返回 X11 硬件键码; 0 表示不在表内 (退回 keyval).
 static unsigned short KeyCodeToHardwareKeycode(int code) {
   for (int i = 0; kKeyMap[i].code; i++) {
     if (kKeyMap[i].code == code) return kKeyMap[i].hw;
@@ -3436,6 +3668,7 @@ static unsigned short KeyCodeToHardwareKeycode(int code) {
   return 0;
 }
 
+// BUG-158-95: OHOS 的 GDK keymap 是 identity, keyval 不会随 Shift/CapsLock
 // 变化. 若不在桥内转换, Shift+a 仍注入小写 'a' (Gecko keypress charCode=0,
 // 大写字母与 !@#$%^&*()_+{}|:"<>?~ 等符号完全无法输入). 按 US 布局转换.
 static unsigned int ApplyShiftCaps(unsigned int keyval, bool shift, bool caps) {
@@ -3466,6 +3699,7 @@ static unsigned int ApplyShiftCaps(unsigned int keyval, bool shift, bool caps) {
   }
 }
 
+// BUG-037: 修饰键状态在桥内跟踪（主窗口 native key 回调与子窗口 ArkTS
 // onKeyEvent 共用；同一时刻只有一个窗口有键盘焦点）。
 static bool g_nat_shift = false, g_nat_ctrl = false, g_nat_alt = false;
 static bool g_nat_caps = false;
@@ -3488,6 +3722,7 @@ void firefox_bridge_notify_layout_size(int width, int height) {
 
 static void DispatchKeyEventInternal(int keycode, int action, bool shift,
                                      bool ctrl, bool alt, void *target_nw) {
+  // BUG-158-34: surface 销毁/重建过渡期拒绝注入 (同 dispatch_touch_event)。
   if (!atomic_load(&g_ready) || !g_gdk_inject_key || !g_ohos_display) return;
 
   // 返回键 (2): 只处理按下; 语义见 ImeHandleBackKey
@@ -3496,6 +3731,8 @@ static void DispatchKeyEventInternal(int keycode, int action, bool shift,
     return;
   }
 
+  /* BUG-158-95: CapsLock 在桥内维护锁存状态并消费（identity keymap 下
+   * Gecko 不跟踪锁存）；Shift/CapsLock 按 US 布局转换 keyval。 */
   if (keycode == 2074) {
     if (action == 0) {
       g_nat_caps = !g_nat_caps;
@@ -3511,6 +3748,10 @@ static void DispatchKeyEventInternal(int keycode, int action, bool shift,
   }
   keyval = ApplyShiftCaps(keyval, shift, g_nat_caps);
 
+  /* 多 Surface 阶段 11: F11 统一在 bridge 拦截。单进程嵌入下 content
+   * 焦点时 Gecko 的 chrome XUL key 收不到 F11（click chrome 才有效），
+   * 因此直接切 chrome 窗口的 window.fullScreen：退出与进入行为一致，
+   * 不依赖焦点；GDK 侧把动作投递到 GTK 主循环执行。 */
   if (keyval == 0xffc8) {
     if (action == 0) {
       void *nw = target_nw != nullptr ? target_nw : g_native_window;
@@ -3522,6 +3763,8 @@ static void DispatchKeyEventInternal(int keycode, int action, bool shift,
     return;
   }
 
+  /* 多 Surface 阶段 14: Esc 退出浏览器全屏（Linux/Firefox 习惯）。仅当
+   * 目标窗口处于全屏时拦截；其它场景（关菜单/停止加载）照常注入。 */
   if (keyval == 0xff1b) {
     void *nw = target_nw != nullptr ? target_nw : g_native_window;
     if (action == 0 && g_gdk_is_fullscreen_for_nw != nullptr &&
@@ -3532,6 +3775,9 @@ static void DispatchKeyEventInternal(int keycode, int action, bool shift,
     }
   }
 
+  /* 多 Surface 阶段 14/16: Alt+F10（GNOME）最大化/还原；部分环境 Alt
+   * 修饰事件不下发，Ctrl+F10 作为等价快捷键兜底。按目标窗口分发到
+   * ArkTS 主窗口 maximize/restore 或子窗口 onSubMaximize。 */
   if (keyval == 0xffc7 && !shift && (alt || ctrl)) {
     if (action == 0) {
       void *nw = target_nw != nullptr ? target_nw : g_native_window;
@@ -3540,6 +3786,9 @@ static void DispatchKeyEventInternal(int keycode, int action, bool shift,
     return;
   }
 
+  /* 多 Surface 阶段 21: F9 最小化（GNOME 用 Alt+F9）。修饰键事件
+   * 在部分环境（uitest/某些输入法）不下发，因此不要求修饰键：F9 直接
+   * 最小化；Alt+F9 在修饰键正常派发时走同一路径。 */
   if (keyval == 0xffc6 && !shift && !ctrl && !alt) {
     if (action == 0) {
       void *nw = target_nw != nullptr ? target_nw : g_native_window;
@@ -3548,6 +3797,9 @@ static void DispatchKeyEventInternal(int keycode, int action, bool shift,
     return;
   }
 
+  /* 多 Surface 阶段 23: Ctrl+F 查找栏。嵌入下单进程 content 焦点时
+   * chrome XUL key 收不到（与 F11/F5 同因）；经 nsICommandManager
+   * doCommand 直接执行 chrome 命令（焦点无关）。 */
   if ((keyval == 0x0066 || keyval == 0x0046) && ctrl && !alt && !shift) {
     if (action == 0) {
       void *nw = target_nw != nullptr ? target_nw : g_native_window;
@@ -3559,6 +3811,9 @@ static void DispatchKeyEventInternal(int keycode, int action, bool shift,
     return;
   }
 
+  /* 多 Surface 阶段 22: Ctrl++/Ctrl+-/Ctrl+0 页面缩放（主/子窗口、
+   * 任意焦点）。桌面习惯：Ctrl+= 放大、Ctrl+- 缩小、Ctrl+0 还原 100%。
+   * Shift+= 经 ApplyShiftCaps 变成 '+'，同样按放大处理。 */
   if (ctrl && !alt &&
       (keyval == GDK_KEY_equal || keyval == GDK_KEY_plus ||
        keyval == GDK_KEY_minus || keyval == GDK_KEY_0)) {
@@ -3585,6 +3840,8 @@ static void DispatchKeyEventInternal(int keycode, int action, bool shift,
     return;
   }
 
+  /* 多 Surface 阶段 17: F5 按目标窗口重载（主/子窗口、任意焦点）。
+   * 单进程嵌入下 content 焦点时 chrome XUL key 收不到 F5。 */
   if (keyval == 0xffc2 && !ctrl && !alt && !shift) {
     if (action == 0) {
       void *nw = target_nw != nullptr ? target_nw : g_native_window;
@@ -3596,6 +3853,7 @@ static void DispatchKeyEventInternal(int keycode, int action, bool shift,
     return;
   }
 
+  /* 多 Surface 阶段 17: Ctrl+Q 退出应用（与 Linux Firefox 一致）。 */
   if ((keyval == 0x0071 || keyval == 0x0051) && ctrl && !alt && !shift) {
     if (action == 0) {
       EmitQuitEvent();
@@ -3617,6 +3875,7 @@ static void DispatchKeyEventInternal(int keycode, int action, bool shift,
   unsigned int time_ms = (unsigned int)(
       std::chrono::duration_cast<std::chrono::milliseconds>(
           std::chrono::steady_clock::now().time_since_epoch()).count());
+  // BUG-158-47: hardware_keycode 填 X11 物理键码 (ComputeDOMCodeNameIndex 按此查表
   // 得 event.code); 不在表内退回 keyval (字母/数字, 维持原行为).
   unsigned short hw = KeyCodeToHardwareKeycode(keycode);
   if (hw == 0) hw = (unsigned short)keyval;
@@ -3626,8 +3885,12 @@ static void DispatchKeyEventInternal(int keycode, int action, bool shift,
   } else {
     g_gdk_inject_key(g_ohos_display, keyval, hw, action == 0, state, time_ms);
   }
-  if (g_gdk_key_trace) {
-    char kb[2048] = {0};
+  // BUG-158-47 diagnostics: pull the backend's key routing trace into hilog.
+  // BUG-158-103: 诊断用 key_trace 缓冲由 g_snprintf 填充, 尾部字符串
+  // (tls/tree) 可能超长触发 glib g_snprintf abort (SIGABRT)。仅在显式
+  // 诊断开关下启用, 且给 8KB 余量避免截断断言。
+  if (g_gdk_key_trace && getenv("FFX_KEY_TRACE")) {
+    char kb[8192] = {0};
     g_gdk_key_trace(kb, sizeof(kb));
     if (kb[0]) {
       OH_LOG_INFO_JS("key_trace: %{public}s", kb);
@@ -3640,6 +3903,8 @@ void firefox_bridge_dispatch_key_event(int keycode, int action, bool shift,
   DispatchKeyEventInternal(keycode, action, shift, ctrl, alt, nullptr);
 }
 
+/* 多 Surface 阶段 4b: 子窗口 ArkTS onKeyEvent 入口。修饰键状态与主窗口
+ * native key 共用；事件按 surfaceId 定向到该子窗口自己的 toplevel。 */
 void firefox_bridge_inject_sub_key(const char *aSurfaceId, int keycode,
                                    int action) {
   if (g_ohos_display == nullptr) {
@@ -3667,6 +3932,10 @@ void firefox_bridge_inject_sub_key(const char *aSurfaceId, int keycode,
                            e->nw);
 }
 
+/* 阶段 14: 子窗口 ArkTS 组合键（Alt+F10 等）。ArkTS onKeyEvent 对
+ * modifier-only 事件不稳定（Alt 可能不下发），因此由 KeyEvent.
+ * getModifierKeyState 读取状态并随主键一并传入；这里直接用该状态分发，
+ * 不改动主窗口 native 路径共享的 g_nat_* 全局。 */
 void firefox_bridge_inject_sub_key_mods(const char *aSurfaceId, int keycode,
                                         int action, int shift, int ctrl,
                                         int alt) {
@@ -3688,6 +3957,7 @@ void firefox_bridge_inject_sub_key_mods(const char *aSurfaceId, int keycode,
                            target_nw);
 }
 
+// BUG-037: 原生键事件入口 (XComponent RegisterKeyEventCallback)。
 // ArkTS onKeyEvent 对主窗口 XComponent 从不触发, 原生回调不经过 ArkTS。
 void firefox_bridge_dispatch_native_key_event(int keycode, int action) {
   // 先更新修饰键跟踪 (Down/Up 都要处理, 避免状态卡死)
@@ -3706,6 +3976,74 @@ void firefox_bridge_dispatch_native_key_event(int keycode, int action) {
 // Navigation control - 对接 Gecko
 // ============================================================
 
+// 手机形态切换: 运行时更新 user.js / userChrome.css, 使旋转屏幕、
+// 折叠屏展开/折叠、平板/手机形态切换无需重启即可生效 (BUG-158-102)。
+void firefox_bridge_set_phone_mode(bool enabled, float dpr) {
+  bool changed = (atomic_load(&g_phone_mode) != enabled);
+  atomic_store(&g_phone_mode, enabled);
+  int milli = (int)(dpr * 1000.0f + 0.5f);
+  if (milli < 500) milli = 500;
+  if (milli > 5000) milli = 5000;
+  bool dpr_changed = (atomic_load(&g_phone_dpr_milli) != milli);
+  atomic_store(&g_phone_dpr_milli, milli);
+  OH_LOG_INFO_JS("set_phone_mode: enabled=%{public}d dpr=%{public}.2f",
+                 enabled ? 1 : 0, milli / 1000.0f);
+  if (!changed && !dpr_changed) return;
+
+  // 同步更新当前 profile 的 user.js / userChrome.css, 避免旋转后残留旧配置
+  // profile 根与 GeckoMainThread 一致: $HOME=/data/storage/el2/base/haps/entry/cache
+  const char *ff_root = "/data/storage/el2/base/haps/entry/cache";
+  char prof[PATH_MAX] = {0};
+  snprintf(prof, sizeof(prof), "%s/ffx-profile", ff_root);
+  struct stat st;
+  if (stat(prof, &st) != 0) {
+    return;
+  }
+  char prefs_path[PATH_MAX];
+  snprintf(prefs_path, sizeof(prefs_path), "%s/user.js", prof);
+  FILE *prefs = fopen(prefs_path, "w");
+  if (prefs) {
+    float scale = milli / 1000.0f;
+    // 手机形态不按超高 DPR 整体放大 chrome (ArkTS 已按 vp 自适应),
+    // 只用 dpr 修正移动 viewport 的 css 像素比, 避免超大屏文字过小/过大。
+    if (enabled) {
+      fprintf(prefs, "user_pref(\"toolkit.legacyUserProfileCustomizations.stylesheets\", true);\n");
+      fprintf(prefs, "user_pref(\"general.useragent.override\", \"Mozilla/5.0 (Android 14; Mobile; rv:158.0) Gecko/158.0 Firefox/158.0\");\n");
+      fprintf(prefs, "user_pref(\"dom.meta-viewport.enabled\", true);\n");
+      fprintf(prefs, "user_pref(\"layout.css.devPixelsPerPx\", \"%.2f\");\n", scale);
+      fprintf(prefs, "user_pref(\"browser.uidensity\", 2);\n");
+      fprintf(prefs, "user_pref(\"browser.touchmode.auto\", true);\n");
+    } else {
+      fprintf(prefs, "user_pref(\"toolkit.legacyUserProfileCustomizations.stylesheets\", false);\n");
+      fprintf(prefs, "user_pref(\"layout.css.devPixelsPerPx\", \"-1.0\");\n");
+      fprintf(prefs, "user_pref(\"browser.uidensity\", 0);\n");
+      fprintf(prefs, "user_pref(\"browser.touchmode.auto\", false);\n");
+    }
+    fclose(prefs);
+  }
+  char css_path[PATH_MAX];
+  snprintf(css_path, sizeof(css_path), "%s/chrome/userChrome.css", prof);
+  mkdir(dirname(css_path), 0755);
+  FILE *css = fopen(css_path, "w");
+  if (css) {
+    if (enabled) {
+      fprintf(css,
+              "/* OpenHarmony phone mode: hide desktop Firefox chrome */\n"
+              "#navigator-toolbox, #titlebar, #TabsToolbar, #nav-bar, "
+              "#PersonalToolbar, #toolbar-menubar, #browser-bottombox, "
+              "#sidebar-box, #sidebar-splitter, #statuspanel, "
+              "#statuspanel-label { display: none !important; "
+              "visibility: collapse !important; }\n"
+              "#browser { margin: 0 !important; padding: 0 !important; }\n");
+    } else {
+      fprintf(css, "/* OpenHarmony desktop mode: no chrome overrides */\n");
+    }
+    fclose(css);
+  }
+  OH_LOG_INFO_JS("set_phone_mode: updated profile prefs (phone=%{public}d)",
+                 enabled ? 1 : 0);
+}
+
 void firefox_bridge_set_startup_url(const char *url) {
   if (url == nullptr) return;
   strncpy(g_startup_url, url, sizeof(g_startup_url) - 1);
@@ -3715,6 +4053,7 @@ void firefox_bridge_set_startup_url(const char *url) {
 
 void firefox_bridge_load_url(const char *url) {
   if (url == nullptr) return;
+  atomic_store(&g_user_navigated, true);
   strncpy(g_current_url, url, sizeof(g_current_url) - 1);
   g_current_url[sizeof(g_current_url) - 1] = '\0';
   OH_LOG_INFO_JS("load_url: %{public}s", url);
@@ -3729,6 +4068,20 @@ void firefox_bridge_load_url(const char *url) {
   }
 }
 
+// 新标签页打开 URL (下载文件文本预览等): 经 libxul glue 的
+// nsIBrowserDOMWindow::openURI(OPEN_NEWTAB_FOREGROUND) 打开, 不覆盖当前页。
+void firefox_bridge_open_url_new_tab(const char *url) {
+  if (url == nullptr) return;
+  atomic_store(&g_user_navigated, true);
+  OH_LOG_INFO_JS("open_url_new_tab: %{public}s", url);
+  if (g_firefox_open_new_tab) {
+    g_firefox_open_new_tab(url);
+  } else {
+    OH_LOG_WARN_JS("FirefoxOHOSOpenURIInNewTab 未找到, 回退当前标签加载");
+    firefox_bridge_load_url(url);
+  }
+}
+
 // 从 libxul glue 拉取实时导航状态, 刷新 bridge 的 atomic 状态。
 static void RefreshNavState() {
   if (!g_firefox_get_nav_state) return;
@@ -3739,11 +4092,12 @@ static void RefreshNavState() {
   atomic_store(&g_can_go_back, b);
   atomic_store(&g_can_go_forward, f);
   if (u[0]) strncpy(g_current_url, u, sizeof(g_current_url) - 1);
-  // 页面标题 (FirefoxOHOSGetTitle, 自 glue 的 docshell 读回)
+  // 页面标题 (FirefoxOHOSGetTitle, 自 glue 的 docshell 读回); 窗口标题
+  // 事件已写入 g_title 时不再覆盖, 避免 docshell 标题滞后。
   if (g_firefox_get_title) {
     char t[1024] = {0};
     g_firefox_get_title(t, sizeof(t));
-    if (t[0]) strncpy(g_title, t, sizeof(g_title) - 1);
+    if (t[0] && g_title[0] == '\0') strncpy(g_title, t, sizeof(g_title) - 1);
   }
 }
 
@@ -3768,6 +4122,13 @@ static int EnsureStartupPageLoaded(void*) {
   if (!g_firefox_load_uri || !g_firefox_get_nav_state || !g_firefox_init_nav)
     return 1; // G_SOURCE_CONTINUE
 
+  // 用户已主动导航 (设置/历史/地址栏等): 立即停止启动页重试, 否则后续
+  // LoadURI(启动页) 会把用户正在加载的页面取消 (BUG-158-104)。
+  if (atomic_load(&g_user_navigated)) {
+    OH_LOG_INFO_JS("EnsureStartupPageLoaded: 用户已导航, 停止启动页重试");
+    return 0; // G_SOURCE_REMOVE
+  }
+
   static int tries = 0;
   // 真正尝试 LoadURI 的次数上限 (约 60s)。空轮询 (窗口未就绪) 不计入,
   // 否则 Gecko 慢启动时会过早放弃。
@@ -3782,6 +4143,11 @@ static int EnsureStartupPageLoaded(void*) {
   bool l = false, b = false, f = false;
   char u[2048] = {0};
   g_firefox_get_nav_state(&l, &b, &f, u, sizeof(u));
+
+  // 已有加载在进行中 (含用户导航或上一次启动页加载): 等待其提交/失败,
+  // 不要重复 LoadURI —— 重复调用会取消当前加载, 离线时导致 url 永远停在
+  // about:blank 并持续重试 (BUG-158-104)。
+  if (l) return 1; // G_SOURCE_CONTINUE
 
   if (u[0] == '\0') {
     // FFX-DIAG 真机定位: 内容壳存在但 currentURI 为 null —— 146 单进程下
@@ -3866,6 +4232,28 @@ void firefox_bridge_get_title(char *out, size_t cap) {
   out[cap - 1] = '\0';
 }
 
+void firefox_bridge_get_phone_ui_state(int *tab_count, bool *secure,
+                                       int *zoom_percent) {
+  if (g_firefox_get_phone_ui_state) {
+    g_firefox_get_phone_ui_state(tab_count, secure, zoom_percent);
+  } else {
+    if (tab_count) *tab_count = 1;
+    if (secure) *secure = false;
+    if (zoom_percent) *zoom_percent = 100;
+  }
+}
+
+void firefox_bridge_set_zoom(float aZoom) {
+  if (g_firefox_set_zoom) g_firefox_set_zoom(aZoom);
+}
+
+void firefox_bridge_run_chrome_command(const char *aCommand) {
+  if (aCommand && g_firefox_run_chrome_command) {
+    g_firefox_run_chrome_command(aCommand);
+  }
+}
+
+// ---- BUG-158-28: 文件选择桥 (匿名 namespace 之外, 外部链接匹配头文件
 // FFX_EXPORT 声明; 同 TU 内引用 g_fp_tsf/CallJsOnRequest 等内部符号合法) ----
 
 void firefox_bridge_filepicker_set_handler(void *env, void *jsFn) {
@@ -3899,12 +4287,13 @@ void firefox_bridge_filepicker_resolve(long long aId, int aOk,
   }
 }
 
+// ---- BUG-158-33: 窗口失焦 → 关闭打开的菜单 (popup) ----
 // ArkTS windowFocusChange(false) → 本函数 → gdk_ohos_display_dismiss_popups
 // (GDK 侧为每个已映射 TEMP toplevel 合成 FOCUS_CHANGE(in=FALSE), 走标准
 // GtkMenuShell focus-out 关闭路径)。has_focus=true 时是 no-op (获焦不改变
 // 已打开/已关闭的菜单状态, 且避免抢走用户正在输入的焦点)。
 void firefox_bridge_window_focus_changed(bool has_focus) {
-  if (has_focus) return;  // 获焦无需操作 — IME 由焦点钩子驱动
+  if (has_focus) return;  // BUG-158-33: 获焦无需操作 — IME 由焦点钩子驱动
   if (g_gdk_dismiss_popups && g_ohos_display) {
     g_gdk_dismiss_popups(g_ohos_display);
     OH_LOG_INFO_JS("window focus loss → dismiss_popups called");

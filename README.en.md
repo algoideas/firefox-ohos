@@ -171,6 +171,7 @@ hdc install build/dist/Firefox-158.0.hap
 | `--no-fetch` | skip the download step |
 | `--rebuild` | rebuild the dependency stack from scratch |
 | `--jobs N` | parallel build jobs (default: `nproc`) |
+| `--abi arm64\|x86_64\|both` | target architecture (default `arm64`; `both` builds and packages a dual-ABI HAP) |
 
 The individual stages can be run on their own:
 
@@ -310,7 +311,9 @@ before installing.
 
 ### HAP
 
-`build-hap.sh` collects the engine, GTK3 and FFmpeg libraries into
+`build-hap.sh` packages both `arm64-v8a` and `x86_64` by default (`-a arm64|x86_64|both`
+or `OHOS_ABIS` overrides it; an ABI without engine artifacts is skipped with a warning).
+It collects the engine, GTK3 and FFmpeg libraries into
 `openharmony/hap/entry/src/main/cpp/libs/<abi>/`, normalises `SONAME` and
 `DT_NEEDED` to bare names (the loader deduplicates by load name, so a mix of
 `libgtk-3.so` and `libgtk-3.so.0` would load the library twice), strips the
@@ -347,10 +350,12 @@ The engine patches are grouped by subsystem:
 | `0005-audio-ohaudio-backend.patch` | OHAudio playback backend for cubeb |
 | `0006-xre-uriloader-docshell.patch` | single-process startup, downloads, pickers |
 | `0007-browser-ui-ohos.patch` | browser UI adjustments |
+| `0008-ohos-158.0.8-fixes.patch` | phone UI bridge, about-page first-paint fix (JIT RWX), extension popup fixes |
 
 Dependency patches add the OpenHarmony build support to fribidi,
 gdk-pixbuf, glib, GTK3, harfbuzz, libffi, libpng and pango.  The GTK3 patch
-adds the `gdk/ohos/` backend.
+adds the `gdk/ohos/` backend; `deps/gtk3/0002-ohos-popup-render-x86_64.patch`
+fixes XUL popup surface painting and the x86_64 sysroot library path.
 
 ---
 

@@ -1,4 +1,5 @@
 // ============================================================================
+// shell_napi.cpp — Firefox 146.0 OHOS 移植：bridge 壳 NAPI（引擎未构建时）
 //
 // 当 146 引擎尚未交叉编译（无 objdir-arm64/dist/include 头）时，本文件编译为
 // libffxbridge.so，向 ArkTS 侧提供与完整桥接层（napi_init.cpp + firefox_bridge.cpp）
@@ -93,6 +94,7 @@ static napi_value SendKey(napi_env env, napi_callback_info /*info*/)
     return undef;
 }
 
+/* BUG-158-28: 文件选择桥 —— 注册 ArkTS 处理器 (napi 线程安全函数) */
 static napi_value SetFilePickerHandler(napi_env env, napi_callback_info info)
 {
     size_t argc = 1;
@@ -106,6 +108,7 @@ static napi_value SetFilePickerHandler(napi_env env, napi_callback_info info)
     return undef;
 }
 
+/* BUG-158-28: ArkTS 选择完成回传 (id, ok, paths) */
 static napi_value ResolveFilePicker(napi_env env, napi_callback_info info)
 {
     size_t argc = 3;

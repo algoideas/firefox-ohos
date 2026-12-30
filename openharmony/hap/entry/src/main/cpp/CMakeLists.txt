@@ -32,14 +32,14 @@ else()
     set(FIREFOX_SRC "${FIREFOX_ROOT}/deps/src/firefox")
 endif()
 
-if(DEFINED ENV{FF_MOZ_OBJDIR})
-    set(FIREFOX_OBJDIR "$ENV{FF_MOZ_OBJDIR}")
-else()
-    set(FIREFOX_OBJDIR "${FIREFOX_SRC}/objdir-arm64")
-endif()
-
 # ===== Target ABI =====
-if(DEFINED ENV{OHOS_ABI})
+# hvigor passes -DOHOS_ARCH=<abi> / -DCMAKE_OHOS_ARCH_ABI=<abi> for each ABI
+# in abiFilters; manual cmake runs can override via the OHOS_ABI env var.
+if(DEFINED CMAKE_OHOS_ARCH_ABI AND NOT CMAKE_OHOS_ARCH_ABI STREQUAL "")
+    set(OHOS_ABI ${CMAKE_OHOS_ARCH_ABI})
+elseif(DEFINED OHOS_ARCH AND NOT OHOS_ARCH STREQUAL "")
+    set(OHOS_ABI ${OHOS_ARCH})
+elseif(DEFINED ENV{OHOS_ABI} AND NOT "$ENV{OHOS_ABI}" STREQUAL "")
     set(OHOS_ABI $ENV{OHOS_ABI})
 else()
     set(OHOS_ABI arm64-v8a)
@@ -48,9 +48,18 @@ endif()
 if(OHOS_ABI STREQUAL "arm64-v8a")
     set(OHOS_ARCH aarch64)
     set(OHOS_TARGET aarch64-linux-ohos)
+    set(OHOS_COMPILER_PREFIX aarch64-unknown-linux-ohos)
+    set(FIREFOX_OBJDIR_NAME objdir-arm64)
+elseif(OHOS_ABI STREQUAL "x86_64")
+    set(OHOS_ARCH x86_64)
+    set(OHOS_TARGET x86_64-linux-ohos)
+    set(OHOS_COMPILER_PREFIX x86_64-unknown-linux-ohos)
+    set(FIREFOX_OBJDIR_NAME objdir-x86_64)
 else()
     message(FATAL_ERROR "Unsupported OHOS_ABI=${OHOS_ABI}")
 endif()
+
+set(FIREFOX_OBJDIR "${FIREFOX_SRC}/${FIREFOX_OBJDIR_NAME}")
 
 message(STATUS "ffxbridge: ABI=${OHOS_ABI} TARGET=${OHOS_TARGET}")
 
@@ -62,8 +71,8 @@ endif()
 set(OHOS_SYSROOT "${OHOS_SDK}/sysroot")
 set(OHOS_LLVM "${OHOS_SDK}/llvm")
 
-set(CMAKE_C_COMPILER "${OHOS_LLVM}/bin/${OHOS_ARCH}-unknown-linux-ohos-clang")
-set(CMAKE_CXX_COMPILER "${OHOS_LLVM}/bin/${OHOS_ARCH}-unknown-linux-ohos-clang++")
+set(CMAKE_C_COMPILER "${OHOS_LLVM}/bin/${OHOS_COMPILER_PREFIX}-clang")
+set(CMAKE_CXX_COMPILER "${OHOS_LLVM}/bin/${OHOS_COMPILER_PREFIX}-clang++")
 set(CMAKE_AR "${OHOS_LLVM}/bin/llvm-ar")
 set(CMAKE_RANLIB "${OHOS_LLVM}/bin/llvm-ranlib")
 

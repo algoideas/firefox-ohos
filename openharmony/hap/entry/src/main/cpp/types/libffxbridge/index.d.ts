@@ -17,6 +17,12 @@ export const setGrePath: (path: string) => void;
 /** 设置启动 URL(XComponent 创建前调用,通过 -url 命令行参数在 Gecko 启动时打开). */
 export const setStartupUrl: (url: string) => void;
 
+/** 手机形态 UI (竖屏手机): 隐藏桌面 chrome 并启用移动 UA/viewport/DPR. */
+export const setPhoneMode: (enabled: boolean, dpr: number) => void;
+
+/** 在新标签页打开 URL. */
+export const openUrlNewTab: (url: string) => void;
+
 /** Navigate to an absolute or relative URL. */
 export const loadUrl: (url: string) => void;
 
@@ -32,6 +38,20 @@ export const canGoForward: () => boolean;
 export const isLoading: () => boolean;
 export const getCurrentUrl: () => string;
 export const getTitle: () => string;
+
+/** 手机形态扩展状态: 标签页数、HTTPS 安全状态、当前页面缩放百分比. */
+export interface PhoneUiState {
+  tabCount: number;
+  secure: boolean;
+  zoomPercent: number;
+}
+export const getPhoneUiState: () => PhoneUiState;
+
+/** 页面缩放; zoom < 0 表示重置 100%. */
+export const setZoom: (zoom: number) => void;
+
+/** 执行桌面 Firefox chrome 命令 (如 Cmd+AddBookmark、Cmd+Print 等). */
+export const runChromeCommand: (command: string) => void;
 
 /** 键盘事件转发 (XComponent onKeyEvent → inject_key). keycode=OHOS KeyCode, action 0=down 1=up. */
 export const sendKey: (keycode: number, action: number, shift: boolean,
